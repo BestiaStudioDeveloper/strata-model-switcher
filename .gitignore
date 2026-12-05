@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.modelctl/
+*.log
+models/
+*.gguf
+*.gguf.part
+.DS_Store

@@ -1,0 +1,14 @@
+{
+  "id": "inkling2",
+  "name": "Inkling 2 Mini",
+  "engine": "ink2",
+  "quant": "NVFP4 en VRAM (exacto)",
+  "desc": "Motor propio (ink2): modelo entero en las tarjetas, con imágenes.",
+  "chips": ["32k–512k ctx", "2×P100 VRAM", "~97 tok/s", "DFlash 2", "imágenes"],
+  "size_gb": 19,
+  "ready_paths": [
+    "/path/al/engine/inkling2/build/ink2_v1",
+    "Inkling-2-Mini-NVFP4-Q8_0.gguf",
+    "venv/bin/python"
+  ]
+}

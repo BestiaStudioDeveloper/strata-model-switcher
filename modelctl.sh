@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODELS_ROOT="${MODELS_ROOT:-$HOME/ai/models}"
+ENGINE_DIR="${ENGINE_DIR:-$HOME/ai/engine/Scream-P100}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8080}"
+STATE_DIR="${MODELCTL_STATE_DIR:-$ENGINE_DIR/.modelctl}"
+PID_FILE="$STATE_DIR/active.pid"
+ACTIVE_FILE="$STATE_DIR/active.name"
+mkdir -p "$STATE_DIR"
+
+meta_field() {  # <dir> <campo> del model.json ("" si no existe o es inválido)
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], "") or "")' "$1/model.json" "$2" 2>/dev/null || true
+}
+
+resolve_dir() {  # <id> -> carpeta del modelo en ~/ai/models ("" si no existe)
+  local want="$1" d id
+  for d in "$MODELS_ROOT"/*/; do
+    [ -f "$d/model.json" ] || continue
+    id="$(meta_field "$d" id)"
+    [ -z "$id" ] && id="$(basename "$d")"
+    [ "$id" = "$want" ] && echo "${d%/}" && return 0
+  done
+  # sin model.json: carpeta con profile.json que se llame igual que el id
+  d="$MODELS_ROOT/$want"
+  [ -f "$d/profile.json" ] && echo "$d" && return 0
+  return 1
+}
+
+start_cmd() {
+  local name="$1" dir engine
+  dir="$(resolve_dir "$name" || true)"
+  if [ -z "$dir" ]; then
+    echo "Modelo desconocido: $name" >&2
+    exit 1
+  fi
+  engine="$(meta_field "$dir" engine)"
+  cd "$ENGINE_DIR"
+  case "$engine" in
+    ink2)
+      # ink2's run.sh takes DATA [CTX] [PORT] positionally; it passes --host 0.0.0.0
+      # to ink2_server.py itself (its default is 127.0.0.1), so no --host here
+      exec bash engine-inkling2/run.sh "$dir" "${CTX:-256k}" "$PORT"
+      ;;
+    *)
+      exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
+      ;;
+  esac
+}
+
+stop_current() {
+  if [ -f "$PID_FILE" ]; then
+    local old_pid
+    old_pid="$(cat "$PID_FILE")"
+    if kill -0 "$old_pid" 2>/dev/null; then
+      kill -TERM -- -"$old_pid" 2>/dev/null || kill -TERM "$old_pid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$old_pid" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -9 -- -"$old_pid" 2>/dev/null || kill -9 "$old_pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE" "$ACTIVE_FILE"
+  fi
+}
+
+status_cmd() {
+  if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    echo "ACTIVE $(cat "$ACTIVE_FILE" 2>/dev/null || echo unknown) PID=$(cat "$PID_FILE") PORT=$PORT"
+  else
+    echo "STOPPED"
+  fi
+}
+
+case "${1:-status}" in
+  list)
+    for d in "$MODELS_ROOT"/*/; do
+      [ -f "$d/model.json" ] || [ -f "$d/profile.json" ] || continue
+      id="$(meta_field "$d" id)"
+      [ -z "$id" ] && id="$(basename "$d")"
+      echo "$id"
+    done
+    ;;
+  status)
+    status_cmd
+    ;;
+  stop)
+    stop_current
+    echo "STOPPED"
+    ;;
+  start|switch)
+    name="${2:?Uso: $0 start <flash-next|edge0|ink2>}"
+    stop_current
+    LOG_FILE="$STATE_DIR/${name}.log"
+    setsid bash -c "exec > \"$LOG_FILE\" 2>&1" _ &
+    : > "$LOG_FILE"
+    setsid bash -c "$(declare -f meta_field resolve_dir start_cmd); MODELS_ROOT='$MODELS_ROOT' ENGINE_DIR='$ENGINE_DIR' HOST='$HOST' PORT='$PORT' start_cmd '$name'" >> "$LOG_FILE" 2>&1 < /dev/null &
+    NEW_PID=$!
+    echo "$NEW_PID" > "$PID_FILE"
+    echo "$name" > "$ACTIVE_FILE"
+    echo "STARTED $name PID=$NEW_PID PORT=$PORT"
+    ;;
+  *)
+    echo "Uso: $0 {list|status|start|switch|stop} [modelo]" >&2
+    exit 1
+    ;;
+esac

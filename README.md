@@ -1,0 +1,185 @@
+# Strata Model Switcher
+
+Web UI ligera para cambiar de motor LLM local (strata / ink2) con un clic:
+activar y detener modelos, con estado en vivo de RAM, GPUs y API del motor.
+
+**Sin dependencias.** La UI es un único archivo Python con la librería estándar
+(funciona sin internet, sin CDNs) y el backend es un script bash. Diseño oscuro,
+tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
+
+## Qué hace
+
+- Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado).
+- **Descubrimiento automático de modelos**: cualquier carpeta en `~/ai/models/` con
+  `model.json` (o `profile.json`) aparece en la UI sin tocar código ni reiniciar.
+- Botones *Activar* / *Detener* con modal de confirmación; carga y descarga en vivo.
+- Barra de progreso de descarga por tarjeta (GB de GGUF en disco).
+- Estado global: RAM (usada/cached), load average, uptime, cada GPU (`nvidia-smi`)
+  y salud del API del motor (`:8080/health`).
+- Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
+
+## Requisitos
+
+- Python 3 (solo stdlib) y bash.
+- `nvidia-smi` opcional: si no está, la fila de GPUs simplemente se omite.
+- Un stack de motores compatible (ver [Estructura esperada](#estructura-esperada)):
+  lanzadores tipo `run.sh` para engines strata y `engine-inkling2/run.sh` para ink2.
+
+## Estructura esperada
+
+Los valores por defecto de las variables de entorno asumen esta layout (fácil de
+adaptar con `ENGINE_DIR` y `MODELS_ROOT`):
+
+```
+~/ai/
+├── engine/Scream-P100/          # ENGINE_DIR
+│   ├── modelctl.sh              # backend de start/stop/status
+│   ├── run.sh                   # lanzador genérico de engines strata
+│   ├── engine-inkling2/run.sh   # lanzador de ink2 (positional: DATA CTX PORT)
+│   └── .modelctl/               # estado y logs (PID, nombre activo, *.log)
+└── models/                      # MODELS_ROOT — aquí se descubren los modelos
+    ├── edge0/                   #   profile.json + model.json + models/*.gguf
+    ├── flash-next/
+    ├── ink2/                    #   model.json + GGUF + venv (sin profile.json)
+    └── qwen4-35b/
+```
+
+## Instalación y arranque
+
+```bash
+git clone https://github.com/BestiaStudioDeveloper/strata-model-switcher
+cd strata-model-switcher
+
+# Opcional: adaptar rutas a tu máquina
+export ENGINE_DIR="$HOME/ai/engine/Scream-P100"
+export MODELS_ROOT="$HOME/ai/models"
+
+python3 web_switcher.py          # http://0.0.0.0:8090
+```
+
+Para dejarlo corriendo tras un reboot (ejemplo con systemd-user):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/strata-switcher.service <<'EOF'
+[Unit]
+Description=Strata Model Switcher
+After=network.target
+
+[Service]
+WorkingDirectory=/path/a/strata-model-switcher
+ExecStart=/usr/bin/python3 web_switcher.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user enable --now strata-switcher
+```
+
+### Variables de entorno
+
+| Variable | Por defecto | Efecto |
+|---|---|---|
+| `UI_PORT` | `8090` | Puerto de la web del switcher |
+| `PORT` | `8080` | Puerto del API del motor |
+| `ENGINE_HOST` | `127.0.0.1` | Host del API del motor |
+| `ENGINE_DIR` | `~/ai/engine/Scream-P100` | Carpeta del motor (modelctl, run.sh) |
+| `MODELCTL` | `$ENGINE_DIR/modelctl.sh` | Path del backend bash |
+| `MODELCTL_STATE_DIR` | `$ENGINE_DIR/.modelctl` | Carpeta de estado/logs |
+| `MODELS_ROOT` | `~/ai/models` | Carpeta donde se descubren modelos |
+| `CTX` | `256k` | (solo ink2) contexto al arrancar |
+
+## Descubrimiento automático de modelos
+
+El switcher y `modelctl.sh` escanean `MODELS_ROOT` **en cada petición** (la UI
+refresca cada 5 s), así que un modelo nuevo aparece solo con crear su carpeta:
+
+```bash
+mkdir ~/ai/models/mi-modelo
+# ... colocar el GGUF y su profile.json del motor ...
+# opcional: model.json para que la tarjeta salga bonita
+```
+
+Reglas de detección:
+
+1. Una carpeta de `MODELS_ROOT` es un modelo si tiene **`model.json`** o
+   **`profile.json`** (cualquier otra carpeta se ignora).
+2. El **`id`** es `model.json → id`, o si no, el nombre de la carpeta.
+   `modelctl.sh start <id>` resuelve el id buscando en todos los `model.json`.
+3. El modelo está **listo** (`Activar` habilitado) si:
+   - tiene `ready_paths` en `model.json` → existen todas esas rutas
+     (absolutas o relativas a la carpeta del modelo), o
+   - si no, existe `profile.json` dentro.
+4. Si no hay `model.json`, la tarjeta se muestra con nombre de carpeta y
+   el tamaño se calcula sumando los GGUF en disco.
+
+### Campos de `model.json`
+
+| Campo | Obligatorio | Descripción |
+|---|---|---|
+| `id` | no | Identificador para `modelctl.sh` (por defecto, nombre de carpeta) |
+| `name` | no | Nombre que se muestra en la tarjeta |
+| `engine` | no | `strata` (por defecto) o `ink2`. Controla **cómo** lo arranca `modelctl.sh` |
+| `quant` | no | Cuantización mostrada bajo el nombre |
+| `desc` | no | Descripción corta de la tarjeta |
+| `chips` | no | Lista de etiquetas (ctx, RAM, tok/s, motor…) |
+| `size_gb` | no | Tamaño nominal; si falta o es 0, se suma el GGUF real en disco |
+| `ready_paths` | no | Rutas que deben existir para marcar el modelo como listo |
+
+Ejemplos en `templates/`: `model.strata.json` y `model.ink2.json`.
+
+> **Nota strata:** si el `profile.json` del motor define `model_name` y
+> `--max-context`, la tarjeta los usa como datos reales (el nombre real del
+> modelo sale como primer chip).
+
+## `modelctl.sh` (backend)
+
+```bash
+modelctl.sh list               # ids de modelos descubiertos en MODELS_ROOT
+modelctl.sh status             # ACTIVE <id> PID=... PORT=...  |  STOPPED
+modelctl.sh start <id>         # detiene el actual y arranca el nuevo (setsid, log aparte)
+modelctl.sh switch <id>        # igual que start
+modelctl.sh stop               # mata el proceso del motor activo
+```
+
+El arranque se hace con `setsid` y redirección de log a
+`$MODELCTL_STATE_DIR/<id>.log`, de modo que el motor sobrevive al switcher.
+
+Lanzamiento por tipo de `engine`:
+
+- `strata` (o sin `engine`): `cd $ENGINE_DIR && bash run.sh <dir-modelo> --host $HOST --port $PORT`
+- `ink2`: `cd $ENGINE_DIR && bash engine-inkling2/run.sh <dir-modelo> ${CTX:-256k} $PORT`
+  (su launcher toma argumentos posicionales y ya binda `0.0.0.0`)
+
+## API HTTP del switcher
+
+| Endpoint | Método | Descripción |
+|---|---|---|
+| `/` | GET | HTML de la UI (con estado inicial embebido) |
+| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs, log |
+| `/action` | POST | `cmd=stop` o `cmd=start&model=<id>` (form-urlencoded) |
+
+Ejemplo:
+
+```bash
+curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running}'
+curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
+```
+
+## Troubleshooting
+
+- **La carga tarda mucho.** Con cache de página caliente tarda ~1 min; tras un
+  reboot (cache fría, disco HDD) puede tardar ~10 min. Prewarm:
+  `cat ~/ai/models/<modelo>/models/*.gguf > /dev/null` antes de cambiar.
+- **Tarjeta con "falta setup".** Faltan las rutas de `ready_paths` o el
+  `profile.json` (según el caso). Revisa el log de la tarjeta en el panel inferior.
+- **`Activar` sale pero el motor no arranca.** El `id` debe resolverse: si la
+  carpeta tiene otro nombre que tu `id` esperado, pon el `id` en `model.json`.
+- **Puerto ocupado.** `UI_PORT=9000 python3 web_switcher.py`.
+- **`Detener` no mata nada.** Si mataste el motor a mano, borra el PID
+  obsoleto: `rm $MODELCTL_STATE_DIR/active.pid`.
+
+## Licencia y autor
+
+MIT — © 2026 [BestiaStudioDeveloper](https://github.com/BestiaStudioDeveloper)

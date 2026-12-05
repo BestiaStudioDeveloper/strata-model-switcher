@@ -1,0 +1,9 @@
+{
+  "id": "mi-modelo",
+  "name": "Mi Modelo 40B",
+  "engine": "strata",
+  "quant": "IQ3_S",
+  "desc": "Descripción corta que sale en la tarjeta.",
+  "chips": ["512k ctx", "~80 GB RAM", "~100 tok/s", "strata-split-2"],
+  "size_gb": 85
+}

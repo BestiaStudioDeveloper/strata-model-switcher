@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Scream P100 · Model Switcher — web UI para modelctl.sh (puerto 8090).
+
+Reemplaza la UI de 2026-12-03: mismo backend (modelctl.sh start/stop/status),
+misma función (activar/detener modelos, ver el log), con diseño nuevo y estado
+en vivo: perfil del motor, RAM, GPUs y progreso de download por tarjeta.
+Solo stdlib; el HTML no usa CDN (funciona sin internet).
+"""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+# Rutas del stack local, todas sobrescribibles por entorno:
+#   ENGINE_DIR          carpeta del motor (modelctl.sh, run.sh)   [~/ai/engine/Scream-P100]
+#   MODELCTL            path del modelctl.sh                       [$ENGINE_DIR/modelctl.sh]
+#   MODELCTL_STATE_DIR  carpeta de estado/logs                     [$ENGINE_DIR/.modelctl]
+#   MODELS_ROOT         carpeta donde se descubren los modelos     [~/ai/models]
+#   PORT                puerto del API del motor                    [8080]
+#   UI_PORT             puerto de esta web                          [8090]
+ENGINE_DIR = Path(os.environ.get("ENGINE_DIR", str(Path.home() / "ai" / "engine" / "Scream-P100")))
+CTL = os.environ.get("MODELCTL", str(ENGINE_DIR / "modelctl.sh"))
+STATE_DIR = Path(os.environ.get("MODELCTL_STATE_DIR", str(ENGINE_DIR / ".modelctl")))
+ENGINE_HOST = os.environ.get("ENGINE_HOST", "127.0.0.1")
+ENGINE_PORT = int(os.environ.get("PORT", "8080"))
+UI_PORT = int(os.environ.get("UI_PORT", "8090"))
+
+# Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
+# (o profile.json) aparece en la UI sin tocar código. model.json es opcional
+# para strata (da nombre/chips/desc; si falta se deriva del directorio).
+MODELS_ROOT = os.environ.get("MODELS_ROOT", str(Path.home() / "ai" / "models"))
+
+
+def discover_models():
+    """Escanea MODELS_ROOT y devuelve las tarjetas con sus metadatos."""
+    out = []
+    root = Path(MODELS_ROOT)
+    if not root.exists():
+        return out
+    for d in sorted(root.iterdir(), key=lambda p: p.name):
+        if not d.is_dir():
+            continue
+        meta = {}
+        mf = d / "model.json"
+        if mf.exists():
+            try:
+                meta = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue  # model.json inválido: no es un modelo
+        elif not (d / "profile.json").exists():
+            continue  # carpeta sin descriptor ni perfil: ignorar
+        st = {
+            "id": meta.get("id") or d.name,
+            "name": meta.get("name") or d.name,
+            "engine": meta.get("engine") or "strata",
+            "quant": meta.get("quant", ""),
+            "desc": meta.get("desc", ""),
+            "chips": meta.get("chips", []),
+            "dir": str(d),
+            "size_gb": float(meta.get("size_gb", 0.0)),
+            "ready_paths": meta.get("ready_paths"),
+        }
+        # Datos reales del perfil del motor (model_name, contexto) si existe.
+        prof = d / "profile.json"
+        if prof.exists():
+            try:
+                c = json.loads(prof.read_text(encoding="utf-8", errors="replace"))
+                st["model_name"] = c.get("model_name", st["name"])
+                for i, a in enumerate(c.get("args", [])):
+                    if a == "--max-context" and i + 1 < len(c["args"]):
+                        st["ctx"] = c["args"][i + 1]
+            except Exception:
+                pass
+        out.append(st)
+    return out
+
+
+def run_ctl(*args):
+    p = subprocess.run([CTL, *args], capture_output=True, text=True, timeout=15)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def active_id():
+    _, st = run_ctl("status")
+    if st.startswith("ACTIVE "):
+        parts = st.split()
+        if len(parts) >= 2:
+            return parts[1]
+    return ""
+
+
+def engine_health():
+    """GET /health del API: {ok, loaded, model} con tolerancia a variantes."""
+    url = f"http://{ENGINE_HOST}:{ENGINE_PORT}/health"
+    try:
+        with urllib.request.urlopen(url, timeout=2.5) as r:
+            body = json.loads(r.read().decode("utf-8", errors="replace"))
+        loaded = body.get("loaded", None)
+        model = body.get("model") or body.get("model_name")
+        return {"ok": True, "loaded": loaded, "model": model}
+    except Exception:
+        return {"ok": False, "loaded": None, "model": None}
+
+
+def gpu_info():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu,power.draw",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+    except Exception:
+        return []
+    gpus = []
+    for line in out.splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) >= 5:
+            try:
+                gpus.append({
+                    "index": int(f[0]),
+                    "used": float(re.sub(r"[^0-9.]", "", f[1])),
+                    "total": float(re.sub(r"[^0-9.]", "", f[2])),
+                    "util": float(re.sub(r"[^0-9.]", "", f[3])),
+                    "power": float(re.sub(r"[^0-9.]", "", f[4])),
+                })
+            except ValueError:
+                pass
+    return gpus
+
+
+def mem_info():
+    vals = {}
+    try:
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":", 1)
+            if k in ("MemTotal", "MemAvailable", "Cached"):
+                vals[k] = int(v.split()[0])
+    except Exception:
+        return {}
+    total = vals.get("MemTotal", 0) / 1048576
+    avail = vals.get("MemAvailable", 0) / 1048576
+    cached = vals.get("Cached", 0) / 1048576
+    return {"total": round(total, 1), "used": round(total - avail, 1),
+            "cached": round(cached, 1), "avail": round(avail, 1)}
+
+
+def load_uptime():
+    try:
+        load = round(float(open("/proc/loadavg").read().split()[0]), 2)
+        up = round(float(open("/proc/uptime").read().split()[0]) / 3600, 1)
+        return load, up
+    except Exception:
+        return None, None
+
+
+def read_tail(model_id, lines=10):
+    log_path = STATE_DIR / f"{model_id}.log"
+    if not log_path.exists():
+        return ""
+    content = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(content[-lines:])
+
+
+def download_progress(path):
+    """GB presentes en models/*.gguf* (incluye .part en curso)."""
+    total = 0.0
+    d = Path(path) / "models"
+    if not d.exists():
+        return 0.0
+    for f in d.iterdir():
+        if f.name.endswith(".gguf") or f.name.endswith(".gguf.part"):
+            try:
+                total += f.stat().st_size / 1e9
+            except OSError:
+                pass
+    return round(total, 1)
+
+
+def model_ready(m):
+    """Si model.json define ready_paths, se comprueban esas (absolutas o
+    relativas al directorio). Sin ellas: el perfil strata basta."""
+    d = Path(m["dir"])
+    if m.get("ready_paths"):
+        return all((Path(p) if p.startswith("/") else d / p).exists()
+                   for p in m["ready_paths"])
+    return (d / "profile.json").exists()
+
+
+def build_state():
+    act = active_id()
+    health = engine_health()
+    models = []
+    for m in discover_models():
+        st = dict(m)
+        st["ready"] = model_ready(m)
+        st["running"] = (m["id"] == act)
+        st["progress_gb"] = download_progress(m["dir"]) if not st["ready"] else 0.0
+        if not st["size_gb"]:  # model.json sin tamaño: el real de los GGUF en disco
+            st["size_gb"] = round(download_progress(m["dir"]), 1) or None
+        models.append(st)
+    log = read_tail(act or "edge0")
+    load, up = load_uptime()
+    return {
+        "active": act,
+        "status_line": run_ctl("status")[1],
+        "engine": health,
+        "mem": mem_info(),
+        "gpus": gpu_info(),
+        "load": load,
+        "uptime_h": up,
+        "models": models,
+        "log": log,
+        "message": take_message(),
+        "ts": time.time(),
+    }
+
+
+_MESSAGE = None
+_MLOCK = threading.Lock()
+
+
+def set_message(msg):
+    global _MESSAGE
+    with _MLOCK:
+        _MESSAGE = msg
+
+
+def take_message():
+    global _MESSAGE
+    with _MLOCK:
+        msg, _MESSAGE = _MESSAGE, None
+    return msg
+
+
+HTML = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scream P100 · Model Switcher</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext x='32' y='52' font-size='56' text-anchor='middle'%3E%F0%9F%98%B1%3C/text%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0e13; --panel: #13171f; --panel2: #0e1218; --border: #1f2733;
+    --text: #e8edf4; --muted: #8b96a5; --accent: #35c08a; --accent-dim: #1d3f2e;
+    --amber: #e2a33f; --red: #d95b52; --mono: ui-monospace,'SF Mono',Cascadia Code,Consolas,monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.45 'Inter',-apple-system,'Segoe UI',Roboto,sans-serif; }
+  .wrap { max-width: 1260px; margin: 0 auto; padding: 24px 18px 40px; }
+  header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+  .mark { flex-shrink:0; font-size:27px; line-height:1; }
+  .logo { font-weight:800; font-size:21px; letter-spacing:.2px; }
+  .logo b { color: var(--accent); }
+  .host { color: var(--muted); font-size: 13px; }
+  .topbar { display:flex; gap:10px; flex-wrap:wrap; margin:14px 0 22px; }
+  .stat { background:var(--panel); border:1px solid var(--border); border-radius:10px;
+          padding:9px 14px; font-size:13px; display:flex; gap:8px; align-items:center; }
+  .stat .k { color: var(--muted); }
+  .bar { width:110px; height:6px; background:#1c2330; border-radius:3px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--accent); border-radius:3px; transition:width .4s; }
+  /* cuatro modelos en una línea; 2 y 1 al achicar */
+  .grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+  @media (max-width:1040px){ .grid{grid-template-columns:repeat(2,minmax(0,1fr))} }
+  @media (max-width:620px){ .grid{grid-template-columns:1fr} }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px;
+          padding:16px; position:relative; display:flex; flex-direction:column;
+          transition:border-color .3s, box-shadow .3s; }
+  .card.running { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent-dim), 0 6px 24px rgba(53,192,138,.08); }
+  .card-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+  .name { font-size:15px; font-weight:700; }
+  .quant { font-size:11px; color:var(--muted); margin-top:2px; }
+  .desc { font-size:12px; color:var(--muted); margin:7px 0 9px; }
+  .chips { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px; }
+  .chip { font-size:10px; padding:2px 8px; border-radius:99px; border:1px solid var(--border);
+          color:#b9c4d1; background:var(--panel2); }
+  .pill { font-size:10px; font-weight:700; letter-spacing:.8px; padding:4px 10px; border-radius:99px;
+          text-transform:uppercase; white-space:nowrap; }
+  .p-on { background:var(--accent-dim); color:#6ee7b7; border:1px solid #2b5c40; }
+  .p-load { background:#3a2c15; color:#f0c67a; border:1px solid #5a4522; animation:blink 1.6s infinite; }
+  .p-off { background:#1a1f27; color:#7d8896; border:1px solid var(--border); }
+  .p-warn { background:#2d1a1a; color:#d98a82; border:1px solid #4a2f2f; }
+  @keyframes blink { 50% { opacity:.45; } }
+  .card-actions { display:flex; justify-content:space-between; gap:8px; margin-top:auto; }
+  button { font:inherit; font-size:13px; font-weight:600; border-radius:9px; padding:8px 16px;
+           cursor:pointer; border:1px solid transparent; transition:background .2s, opacity .2s; }
+  .btn-go { background:var(--accent); color:#08130c; }
+  .btn-go:hover { background:#42d99e; }
+  .btn-stop { background:transparent; color:var(--red); border-color:#4a2f2f; }
+  .btn-stop:hover { background:#241717; }
+  button:disabled { opacity:.35; cursor:not-allowed; }
+  .dl { font-size:12px; color:var(--amber); margin-bottom:10px; font-family:var(--mono); }
+  .dlbar { height:4px; background:#1c2330; border-radius:2px; margin-top:4px; overflow:hidden; }
+  .dlbar i { display:block; height:100%; background:var(--amber); border-radius:2px; transition:width .5s; }
+  .logwrap { margin-top:24px; background:var(--panel); border:1px solid var(--border); border-radius:14px; }
+  .loghead { display:flex; justify-content:space-between; align-items:center; padding:12px 16px;
+             border-bottom:1px solid var(--border); font-size:13px; }
+  .loghead .k { color:var(--muted); }
+  pre { margin:0; padding:12px 16px; font:12px/1.45 var(--mono); color:#a8b4c2;
+        max-height:320px; overflow-y:auto; white-space:pre-wrap; }
+  .toast { position:fixed; right:20px; bottom:20px; background:#182029; border:1px solid var(--border);
+           border-left:3px solid var(--accent); padding:12px 18px; border-radius:10px; font-size:13px;
+           box-shadow:0 8px 30px rgba(0,0,0,.4); opacity:0; transform:translateY(10px); transition:.3s; max-width:420px; }
+  .toast.show { opacity:1; transform:none; }
+  .modal-bg { position:fixed; inset:0; background:rgba(4,6,9,.7); display:none;
+              align-items:center; justify-content:center; z-index:20; backdrop-filter: blur(2px); }
+  .modal-bg.open { display:flex; }
+  .modal { background:var(--panel); border:1px solid var(--border); border-radius:16px;
+           padding:22px; max-width:440px; width:92%; box-shadow:0 20px 60px rgba(0,0,0,.5); }
+  .modal h3 { margin:0 0 10px; font-size:17px; }
+  .modal p { font-size:13px; color:var(--muted); margin:0 0 18px; }
+  .modal .card-actions { justify-content:flex-end; }
+  footer { margin-top:28px; font-size:12px; color:#5c6674; text-align:center; }
+  footer .sig { margin-top:6px; }
+  footer a { color:var(--accent); text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
+  footer a:hover { color:#42d99e; text-decoration:underline; }
+  footer a svg { width:13px; height:13px; fill:currentColor; flex-shrink:0; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex-shrink:0; }
+  .dot.hot { background: var(--amber); }
+  @media (max-width:620px){ .grid{grid-template-columns:1fr} .wrap{padding:14px 12px 30px}
+    .stat{font-size:12px;padding:7px 10px} .bar{width:64px} .logo{font-size:17px} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="mark">😱</div>
+    <div class="logo">Scream <b>P100</b> · Model Switcher</div>
+    <div class="host" id="hostline"></div>
+  </header>
+  <div class="topbar" id="topbar"></div>
+  <div class="grid" id="grid"></div>
+  <div class="logwrap">
+    <div class="loghead"><span class="k">Log — <span id="logname">—</span></span>
+      <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
+    </div>
+    <pre id="log"></pre>
+  </div>
+  <footer>modelctl.sh · API del modelo en :8080 · actualización cada 5 s
+    <div class="sig">Hecho por <a href="https://github.com/BestiaStudioDeveloper" target="_blank" rel="noopener" title="GitHub de BestiaStudioDeveloper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>BestiaStudioDeveloper</a></div>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal-bg" id="modalbg">
+  <div class="modal">
+    <h3 id="mtitle"></h3>
+    <p id="mbody"></p>
+    <div class="card-actions">
+      <button class="btn-stop" id="mcancel">Cancelar</button>
+      <button class="btn-go" id="mok">Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const INITIAL = __INITIAL__;
+let S = INITIAL, pending = null;
+const $ = (id) => document.getElementById(id);
+
+function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
+
+function render(){
+  $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
+
+  const mem = S.mem || {};
+  let top = `<div class="stat"><span class="k">RAM</span> ${mem.used ?? "?"}/${mem.total ?? "?"} GB
+    <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>`;
+  top += `<div class="stat"><span class="k">cache</span> ${mem.cached ?? "?"} GB</div>`;
+  for (const g of (S.gpus||[])) {
+    const hot = g.util > 50;
+    top += `<div class="stat"><div class="dot ${hot?'hot':''}"></div> P100 #${g.index}
+      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W</div>`;
+  }
+  const e = S.engine || {};
+  const apic = e.ok ? (e.loaded ? 'p-on' : 'p-load') : 'p-off';
+  const apit = e.ok ? (e.loaded ? 'cargado' : 'cargando') : 'sin motor';
+  top += `<div class="stat"><span class="k">API :${8080}</span> ${pill({t:apit, c:apic})}</div>`;
+  $("topbar").innerHTML = top;
+
+  $("grid").innerHTML = S.models.map(m => {
+    let badge, stt = "";
+    if (!m.ready)      { badge = pill({t:"falta setup", c:"p-warn"}); }
+    else if (m.running && e.ok && e.loaded) { badge = pill({t:"cargado", c:"p-on"}); stt="running"; }
+    else if (m.running)                    { badge = pill({t:"cargando", c:"p-load"}); stt="running"; }
+    else                                 { badge = pill({t:"inactivo", c:"p-off"}); }
+    const chips = [...m.chips];
+    if (m.model_name) chips.unshift(m.model_name);
+    const dl = (!m.ready && m.progress_gb > 0 && m.size_gb) ?
+      `<div class="dl">descargando ${m.progress_gb} / ${m.size_gb} GB<div class="dlbar"><i style="width:${(m.progress_gb/m.size_gb*100).toFixed(1)}%"></i></div></div>` : "";
+    const go = m.ready ? `<button class="btn-go" onclick="askStart('${m.id}')">Activar</button>` :
+      `<button class="btn-go" disabled>Sin perfil</button>`;
+    const stop = m.running ? `<button class="btn-stop" onclick="askStop()">Detener</button>` : "";
+    return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${m.name}</div>
+      <div class="quant">${m.quant}</div></div>${badge}</div>
+      <div class="desc">${m.desc}</div><div class="chips">${chips.map(c=>`<span class="chip">${c}</span>`).join("")}</div>
+      ${dl}<div class="card-actions">${go}${stop}</div></div>`;
+  }).join("");
+
+  $("logname").textContent = S.active || "—";
+  const el = $("log"); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+  el.textContent = S.log || "(sin log)";
+  if (document.getElementById("autoscroll").checked && atBottom) el.scrollTop = el.scrollHeight;
+}
+
+function toast(msg){
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(()=>t.classList.remove("show"), 6000);
+}
+
+function askStart(id){
+  const m = S.models.find(x=>x.id===id); const cur = S.active;
+  $("mtitle").textContent = `Activar ${m.name}`;
+  $("mbody").innerHTML = (cur ? `Se detendrá <b>${cur}</b> y el API (:8080) quedará fuera unos minutos.<br>` : "")
+    + "Carga: ~1 min si la cache RAM está caliente, hasta ~10 min tras un reboot.";
+  pending = ()=>doAction({cmd:"start", model:id});
+  $("modalbg").classList.add("open");
+}
+function askStop(){
+  $("mtitle").textContent = `Detener ${S.active || "el motor"}`;
+  $("mbody").textContent = "El API (:8080) dejará de responder hasta que se active un modelo.";
+  pending = ()=>doAction({cmd:"stop"});
+  $("modalbg").classList.add("open");
+}
+$("mcancel").onclick = ()=>{ $("modalbg").classList.remove("open"); pending=null; };
+$("modalbg").onclick = (ev)=>{ if(ev.target.id==="modalbg"){ $("modalbg").classList.remove("open"); pending=null; } };
+$("mok").onclick = ()=>{ $("modalbg").classList.remove("open"); const p=pending; pending=null; if(p) p(); };
+
+async function doAction(form){
+  toast("enviando…");
+  try {
+    const r = await fetch("/action", {method:"POST",
+      body:new URLSearchParams(form), headers:{"Content-Type":"application/x-www-form-urlencoded"}});
+    const j = await r.json(); toast(j.message || "ok");
+  } catch(e){ toast("error: "+e.message); }
+  refresh(); setTimeout(refresh, 4000);
+}
+
+async function refresh(){
+  try { const r = await fetch("/api/state"); S = await r.json();
+        if (S.message) toast(S.message);
+        render(); } catch(e){}
+}
+
+render(); setInterval(refresh, 5000);
+</script>
+<noscript><p style="padding:20px;color:#e8edf4">Esta UI necesita JavaScript. Backend: modelctl.sh (start|stop).</p></noscript>
+</body>
+</html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/state":
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(build_state()).encode())
+        elif path in ("/", "/index.html"):
+            body = HTML.replace("__INITIAL__", json.dumps(build_state()).replace("</", "<\\/")).encode("utf-8")
+            self._send(200, "text/html; charset=utf-8", body)
+        else:
+            self._send(404, "text/plain", b"not found")
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/action":
+            self._send(404, "text/plain", b"not found")
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        data = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"))
+        cmd = data.get("cmd", [""])[0]
+        model = data.get("model", [""])[0]
+        known = {m["id"] for m in discover_models()}
+        if cmd == "stop":
+            _, out = run_ctl("stop")
+            set_message(f"modelo detenido — {out}")
+        elif cmd == "start" and model in known:
+            _, out = run_ctl("start", model)
+            set_message(f"{out} (la carga tarda ~1 min en cache caliente)")
+        else:
+            set_message("Acción no válida")
+        self._send(200, "application/json; charset=utf-8",
+                   json.dumps({"ok": True, "message": take_message() or "ok"}).encode())
+
+    def log_message(self, format, *args):
+        return
+
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("0.0.0.0", UI_PORT), Handler)
+    print(f"Web switcher en http://0.0.0.0:{UI_PORT}")
+    server.serve_forever()
