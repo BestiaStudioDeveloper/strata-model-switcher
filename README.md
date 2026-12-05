@@ -7,6 +7,11 @@ activar y detener modelos, con estado en vivo de RAM, GPUs y API del motor.
 (funciona sin internet, sin CDNs) y el backend es un script bash. Diseño oscuro,
 tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
 
+![Strata Model Switcher](screenshots/switcher.png)
+
+*Estado en vivo (RAM, GPUs, API), 4 tarjetas detectadas automáticamente con los
+botones fijos abajo y firma del autor en el pie.*
+
 ## Qué hace
 
 - Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado).
