@@ -9,8 +9,7 @@ tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
 
 ![Strata Model Switcher](screenshots/switcher.png)
 
-*Estado en vivo (RAM, GPUs, API), 4 tarjetas detectadas automáticamente con los
-botones fijos abajo y firma del autor en el pie.*
+*Estado en vivo (RAM, GPUs, API), 4 tarjetas detectadas automáticamente.*
 
 ## Qué hace
 
