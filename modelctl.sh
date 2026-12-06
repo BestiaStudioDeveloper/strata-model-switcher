@@ -29,7 +29,7 @@ resolve_dir() {  # <id> -> carpeta del modelo en ~/ai/models ("" si no existe)
 }
 
 start_cmd() {
-  local name="$1" dir engine
+  local name="${MODEL_NAME:-$1}" dir engine
   dir="$(resolve_dir "$name" || true)"
   if [ -z "$dir" ]; then
     echo "Modelo desconocido: $name" >&2
@@ -91,11 +91,20 @@ case "${1:-status}" in
     ;;
   start|switch)
     name="${2:?Uso: $0 start <flash-next|edge0|ink2>}"
+    # El nombre va a rutas y a un subshell: rechazar slashes y comillas, y
+    # exigir que exista el modelo ANTES de tocar el sistema de archivos.
+    case "$name" in
+      */*|*\'*) echo "Nombre de modelo inválido: $name" >&2; exit 1 ;;
+    esac
+    resolve_dir "$name" >/dev/null || { echo "Modelo desconocido: $name" >&2; exit 1; }
     stop_current
     LOG_FILE="$STATE_DIR/${name}.log"
-    setsid bash -c "exec > \"$LOG_FILE\" 2>&1" _ &
     : > "$LOG_FILE"
-    setsid bash -c "$(declare -f meta_field resolve_dir start_cmd); MODELS_ROOT='$MODELS_ROOT' ENGINE_DIR='$ENGINE_DIR' HOST='$HOST' PORT='$PORT' start_cmd '$name'" >> "$LOG_FILE" 2>&1 < /dev/null &
+    # name NO se interpola en el texto del script: va por entorno y el
+    # subshell lo expande como variable, nunca como código.
+    env MODELS_ROOT="$MODELS_ROOT" ENGINE_DIR="$ENGINE_DIR" \
+        HOST="$HOST" PORT="$PORT" CTX="${CTX:-256k}" MODEL_NAME="$name" \
+        setsid bash -c "$(declare -f meta_field resolve_dir start_cmd); start_cmd" >> "$LOG_FILE" 2>&1 < /dev/null &
     NEW_PID=$!
     echo "$NEW_PID" > "$PID_FILE"
     echo "$name" > "$ACTIVE_FILE"

@@ -16,7 +16,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 # Rutas del stack local, todas sobrescribibles por entorno:
 #   ENGINE_DIR          carpeta del motor (modelctl.sh, run.sh)   [~/ai/engine/Scream-P100]
@@ -25,12 +25,20 @@ from urllib.parse import parse_qs
 #   MODELS_ROOT         carpeta donde se descubren los modelos     [~/ai/models]
 #   PORT                puerto del API del motor                    [8080]
 #   UI_PORT             puerto de esta web                          [8090]
+#   BIND_HOST           interfaz de escucha de esta web             [127.0.0.1]
+#   UI_TOKEN            clave de acceso a la web (obligatoria si
+#                       BIND_HOST no es loopback)                   ["" = sin auth]
 ENGINE_DIR = Path(os.environ.get("ENGINE_DIR", str(Path.home() / "ai" / "engine" / "Scream-P100")))
 CTL = os.environ.get("MODELCTL", str(ENGINE_DIR / "modelctl.sh"))
 STATE_DIR = Path(os.environ.get("MODELCTL_STATE_DIR", str(ENGINE_DIR / ".modelctl")))
 ENGINE_HOST = os.environ.get("ENGINE_HOST", "127.0.0.1")
 ENGINE_PORT = int(os.environ.get("PORT", "8080"))
 UI_PORT = int(os.environ.get("UI_PORT", "8090"))
+# La web escucha por defecto SOLO en loopback. Para exponerla a la LAN hay que
+# definir UI_TOKEN además de BIND_HOST; sin token se niega a arrancar fuera
+# de loopback (ver el guard al final del archivo).
+BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
+UI_TOKEN = os.environ.get("UI_TOKEN", "").strip()
 
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
@@ -366,6 +374,10 @@ HTML = r"""<!doctype html>
 const INITIAL = __INITIAL__;
 let S = INITIAL, pending = null;
 const $ = (id) => document.getElementById(id);
+// Todo valor que venga del servidor (metadatos de model.json) se escapa antes
+// de inyectarlo en innerHTML: sin esto un nombre con <script> ejecutaría JS.
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
 
 function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 
@@ -397,12 +409,12 @@ function render(){
     if (m.model_name) chips.unshift(m.model_name);
     const dl = (!m.ready && m.progress_gb > 0 && m.size_gb) ?
       `<div class="dl">descargando ${m.progress_gb} / ${m.size_gb} GB<div class="dlbar"><i style="width:${(m.progress_gb/m.size_gb*100).toFixed(1)}%"></i></div></div>` : "";
-    const go = m.ready ? `<button class="btn-go" onclick="askStart('${m.id}')">Activar</button>` :
+    const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
       `<button class="btn-go" disabled>Sin perfil</button>`;
-    const stop = m.running ? `<button class="btn-stop" onclick="askStop()">Detener</button>` : "";
-    return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${m.name}</div>
-      <div class="quant">${m.quant}</div></div>${badge}</div>
-      <div class="desc">${m.desc}</div><div class="chips">${chips.map(c=>`<span class="chip">${c}</span>`).join("")}</div>
+    const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
+    return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
+      <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
+      <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
       ${dl}<div class="card-actions">${go}${stop}</div></div>`;
   }).join("");
 
@@ -420,7 +432,7 @@ function toast(msg){
 function askStart(id){
   const m = S.models.find(x=>x.id===id); const cur = S.active;
   $("mtitle").textContent = `Activar ${m.name}`;
-  $("mbody").innerHTML = (cur ? `Se detendrá <b>${cur}</b> y el API (:8080) quedará fuera unos minutos.<br>` : "")
+  $("mbody").innerHTML = (cur ? `Se detendrá <b>${esc(cur)}</b> y el API (:8080) quedará fuera unos minutos.<br>` : "")
     + "Carga: ~1 min si la cache RAM está caliente, hasta ~10 min tras un reboot.";
   pending = ()=>doAction({cmd:"start", model:id});
   $("modalbg").classList.add("open");
@@ -446,16 +458,39 @@ async function doAction(form){
 }
 
 async function refresh(){
-  try { const r = await fetch("/api/state"); S = await r.json();
+  try { const r = await fetch("/api/state");
+        if (r.status === 401) { location.href = "/"; return; }
+        S = await r.json();
         if (S.message) toast(S.message);
         render(); } catch(e){}
 }
+
+// Delegación de eventos: los botones llevan el id del modelo en data-model
+// (nunca dentro de un string de JS inline), así no hay inyección por nombre.
+$("grid").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button");
+  if (!b || b.disabled) return;
+  if (b.dataset.model) askStart(b.dataset.model);
+  else if (b.classList.contains("btn-stop")) askStop();
+});
 
 render(); setInterval(refresh, 5000);
 </script>
 <noscript><p style="padding:20px;color:#e8edf4">Esta UI necesita JavaScript. Backend: modelctl.sh (start|stop).</p></noscript>
 </body>
 </html>"""
+
+
+LOGIN_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Model Switcher</title></head>
+<body style="font:15px sans-serif;background:#0b0e13;color:#e8edf4;padding:40px">
+<h3>Scream P100 · Model Switcher — acceso protegido</h3>
+<form method="get" action="/">
+<input type="password" name="t" placeholder="UI_TOKEN" style="padding:6px;border-radius:6px">
+<button style="padding:6px 14px;border-radius:6px">Entrar</button>
+</form>
+<p style="color:#8b96a5;font-size:12px">O añade <code>?t=&lt;token&gt;</code> a la URL.
+La sesión se guarda en una cookie HttpOnly.</p>
+</body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -467,8 +502,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _cookie_ok(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            if part.strip() == f"switcher_token={UI_TOKEN}":
+                return True
+        return False
+
+    def _authorized(self):
+        """Sin UI_TOKEN configurado no hay auth (solo tiene sentido en loopback)."""
+        if not UI_TOKEN:
+            return True
+        if self.headers.get("X-UI-Token") == UI_TOKEN:
+            return True
+        return self._cookie_ok()
+
+    def _query_token(self):
+        qs = self.path.split("?")[1] if "?" in self.path else ""
+        return parse_qs(qs).get("t", [""])[0]
+
     def do_GET(self):
         path = self.path.split("?")[0]
+        if UI_TOKEN and not self._authorized():
+            if path == "/" and self._query_token() == UI_TOKEN:
+                # Token correcto en la URL: fijar cookie de sesión y redirigir.
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie",
+                                 f"switcher_token={UI_TOKEN}; Path=/; HttpOnly; SameSite=Lax")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send(401, "text/html; charset=utf-8", LOGIN_HTML.encode("utf-8"))
+            return
         if path == "/api/state":
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(build_state()).encode())
@@ -482,6 +547,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?")[0] != "/action":
             self._send(404, "text/plain", b"not found")
             return
+        if not self._authorized():
+            self._send(401, "application/json; charset=utf-8",
+                       json.dumps({"ok": False, "message": "no autorizado"}).encode())
+            return
+        # CSRF: si el navegador envía Origin/Referer, su host debe coincidir
+        # con el Host al que respondemos (el Referer lleva ruta, urlparse lo
+        # deja limpio).
+        origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        host = self.headers.get("Host", "")
+        if origin and host:
+            if urlparse(origin).netloc != host:
+                self._send(403, "application/json; charset=utf-8",
+                           json.dumps({"ok": False, "message": "origen no permitido"}).encode())
+                return
         length = int(self.headers.get("Content-Length", "0"))
         data = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"))
         cmd = data.get("cmd", [""])[0]
@@ -503,6 +582,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("0.0.0.0", UI_PORT), Handler)
-    print(f"Web switcher en http://0.0.0.0:{UI_PORT}")
+    if BIND_HOST not in ("127.0.0.1", "localhost", "::1") and not UI_TOKEN:
+        raise SystemExit(
+            "BIND_HOST no es loopback: define UI_TOKEN (clave larga y aleatoria, "
+            "p.ej. `openssl rand -hex 24`) para autenticar la web, o usa "
+            "BIND_HOST=127.0.0.1.")
+    server = ThreadingHTTPServer((BIND_HOST, UI_PORT), Handler)
+    print(f"Web switcher en http://{BIND_HOST}:{UI_PORT}"
+          + (" · protegida con token" if UI_TOKEN else " · sin auth (solo loopback)"))
     server.serve_forever()

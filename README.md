@@ -58,7 +58,15 @@ cd strata-model-switcher
 export ENGINE_DIR="$HOME/ai/engine/Scream-P100"
 export MODELS_ROOT="$HOME/ai/models"
 
-python3 web_switcher.py          # http://0.0.0.0:8090
+python3 web_switcher.py          # http://127.0.0.1:8090 (solo esta máquina)
+```
+
+Para abrirlo a la LAN **hay que poner token** (obligatorio por diseño):
+
+```bash
+export BIND_HOST=0.0.0.0                          # o la IP concreta de la interfaz
+export UI_TOKEN="$(openssl rand -hex 24)"         # guárdalo en un gestor de claves
+python3 web_switcher.py                           # pide ?t=<token> al abrir la web
 ```
 
 Para dejarlo corriendo tras un reboot (ejemplo con systemd-user):
@@ -86,6 +94,8 @@ systemctl --user enable --now strata-switcher
 | Variable | Por defecto | Efecto |
 |---|---|---|
 | `UI_PORT` | `8090` | Puerto de la web del switcher |
+| `BIND_HOST` | `127.0.0.1` | Interfaz de escucha de la web (si no es loopback, `UI_TOKEN` es obligatorio) |
+| `UI_TOKEN` | vacío (sin auth) | Clave de acceso a la web: cookie HttpOnly tras `/?t=<token>`, o header `X-UI-Token` |
 | `PORT` | `8080` | Puerto del API del motor |
 | `ENGINE_HOST` | `127.0.0.1` | Host del API del motor |
 | `ENGINE_DIR` | `~/ai/engine/Scream-P100` | Carpeta del motor (modelctl, run.sh) |
@@ -170,6 +180,28 @@ Ejemplo:
 curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running}'
 curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 ```
+
+## Seguridad
+
+- **La web escucha solo en `127.0.0.1` por defecto.** Si quieres exponerla a la
+  LAN, `BIND_HOST` no loopback **exige** `UI_TOKEN`: el servidor se niega a
+  arrancar sin clave. Autenticación por cookie HttpOnly (`/?t=<token>`) o
+  header `X-UI-Token`.
+- **POST `/action` valida el origen** (`Origin`/`Referer` contra `Host`):
+  bloquea CSRF desde otras páginas.
+- **Los metadatos de `model.json` se escapan en el HTML** (nombre, desc, chips,
+  id): un `model.json` malicioso no puede ejecutar JS en tu navegador.
+- **`modelctl.sh` valida el nombre del modelo** antes de usarlo (rechaza
+  `/` y comillas, y exige que el modelo exista) y lo pasa al subshell **por
+  entorno**, nunca interpolado en código.
+- El **API del motor (`:8080`) no tiene autenticación** — es el diseño de
+  llama.cpp. Si `HOST=0.0.0.0`, cualquier host de tu red puede usar el modelo
+  y consumir la GPU. Restringe con firewall si no es necesario:
+
+  ```bash
+  sudo iptables -A INPUT -p tcp --dport 8080 -s 192.168.0.0/24 -j ACCEPT
+  sudo iptables -A INPUT -p tcp --dport 8080 -j DROP
+  ```
 
 ## Troubleshooting
 
