@@ -117,10 +117,16 @@ def engine_health():
         return {"ok": False, "loaded": None, "model": None}
 
 
+def _smi_num(s):
+    """'52' -> 52.0; '[N/A]' o vacío -> None."""
+    s = re.sub(r"[^0-9.]", "", s)
+    return float(s) if s else None
+
+
 def gpu_info():
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu,power.draw",
+            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu",
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=3,
         ).stdout.strip()
@@ -133,12 +139,13 @@ def gpu_info():
             try:
                 gpus.append({
                     "index": int(f[0]),
-                    "used": float(re.sub(r"[^0-9.]", "", f[1])),
-                    "total": float(re.sub(r"[^0-9.]", "", f[2])),
-                    "util": float(re.sub(r"[^0-9.]", "", f[3])),
-                    "power": float(re.sub(r"[^0-9.]", "", f[4])),
+                    "used": _smi_num(f[1]),
+                    "total": _smi_num(f[2]),
+                    "util": _smi_num(f[3]),
+                    "power": _smi_num(f[4]),
+                    "temp": _smi_num(f[5]) if len(f) >= 6 else None,
                 })
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
     return gpus
 
@@ -201,9 +208,74 @@ def model_ready(m):
     return (d / "profile.json").exists()
 
 
+# --- Tiempos de carga por modelo -------------------------------------------
+# load_times.json (en STATE_DIR) guarda la duración de la última carga
+# completa de cada modelo, para estimar cuánto falta hasta que esté activo:
+#   {id: {"ts": fin_epoch, "dur": segundos, "session": inicio_epoch}}
+# La sesión de carga se cierra cuando /health reporta loaded=true. Si el
+# start vino de esta web hay hora exacta (_PEND); si vino de la CLI se
+# aproxima con la primera observación del modelo arrancando (_SESS, error ~5 s).
+LOAD_FILE = STATE_DIR / "load_times.json"
+_PEND: dict = {"model": None, "t": None}
+_SESS: dict = {"model": None, "t": None}
+_PLOCK = threading.Lock()
+
+
+def _read_load_times():
+    try:
+        return json.loads(LOAD_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_load_times(data):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LOAD_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(LOAD_FILE)
+    except Exception:
+        pass
+
+
+def track_loading(act, health):
+    """Cierra la carga en curso cuando el motor reporta loaded y persiste la
+    duración. Devuelve el historial {id: registro} para la UI."""
+    now = time.time()
+    data = _read_load_times()
+    with _PLOCK:
+        # Descartar sesiones de un modelo que ya no es el activo.
+        if _PEND["model"] and act and _PEND["model"] != act:
+            _PEND["model"] = _PEND["t"] = None
+        if _SESS["model"] and act and _SESS["model"] != act:
+            _SESS["model"] = _SESS["t"] = None
+        pmodel, pt = _PEND["model"], _PEND["t"]
+        smodel, stime = _SESS["model"], _SESS["t"]
+    if act and health.get("loaded"):
+        # Carga terminada: dur = ahora - inicio de la sesión.
+        start = pt if pmodel == act else stime
+        if start is not None and (data.get(act) or {}).get("session") != start:
+            data[act] = {"ts": now, "dur": round(max(0.0, now - start), 1),
+                         "session": start}
+            _write_load_times(data)
+        with _PLOCK:
+            if pmodel == act:
+                _PEND["model"] = _PEND["t"] = None
+            if smodel == act:
+                _SESS["model"] = _SESS["t"] = None
+    elif act and not health.get("loaded"):
+        # El motor arrancó sin start propio (CLI): hora aproximada de inicio.
+        if pmodel != act and smodel != act:
+            with _PLOCK:
+                if _SESS["model"] != act:
+                    _SESS["model"], _SESS["t"] = act, now
+    return data
+
+
 def build_state():
     act = active_id()
     health = engine_health()
+    load_times = track_loading(act, health)
     models = []
     for m in discover_models():
         st = dict(m)
@@ -212,6 +284,20 @@ def build_state():
         st["progress_gb"] = download_progress(m["dir"]) if not st["ready"] else 0.0
         if not st["size_gb"]:  # model.json sin tamaño: el real de los GGUF en disco
             st["size_gb"] = round(download_progress(m["dir"]), 1) or None
+        rec = load_times.get(m["id"])
+        if rec:  # última carga completa medida: duración y cuándo terminó
+            st["last_load_dur"] = rec["dur"]
+            st["last_load_ts"] = rec["ts"]
+        if st["running"] and not health.get("loaded"):
+            # Carga en curso: cuánto lleva y, con histórico, cuánto queda.
+            with _PLOCK:
+                start = _PEND["t"] if _PEND["model"] == m["id"] else (
+                    _SESS["t"] if _SESS["model"] == m["id"] else None)
+            if start is not None:
+                el = max(0.0, time.time() - start)
+                st["load_elapsed"] = round(el)
+                if rec:
+                    st["load_eta"] = max(0, round(rec["dur"] - el))
         models.append(st)
     log = read_tail(act or "edge0")
     load, up = load_uptime()
@@ -333,6 +419,10 @@ HTML = r"""<!doctype html>
   footer a svg { width:13px; height:13px; fill:currentColor; flex-shrink:0; }
   .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex-shrink:0; }
   .dot.hot { background: var(--amber); }
+  .dot.crit { background: var(--red); }
+  /* línea de tiempos de carga en cada tarjeta (última carga / carga en curso) */
+  .loadinfo { font:11px/1.5 var(--mono); color:var(--muted); margin:0 0 9px; }
+  .loadinfo.now { color:var(--amber); }
   @media (max-width:620px){ .grid{grid-template-columns:1fr} .wrap{padding:14px 12px 30px}
     .stat{font-size:12px;padding:7px 10px} .bar{width:64px} .logo{font-size:17px} }
 </style>
@@ -378,6 +468,19 @@ const $ = (id) => document.getElementById(id);
 // de inyectarlo en innerHTML: sin esto un nombre con <script> ejecutaría JS.
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"})[c]);
+// Duración/antigüedad legible para los tiempos de carga.
+function fmtDur(s){
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + " s";
+  const m = Math.floor(s/60), r = s%60;
+  return r ? `${m} min ${String(r).padStart(2,"0")} s` : `${m} min`;
+}
+function fmtAgo(s){
+  s = Math.max(0, Math.round(s));
+  if (s < 120) return fmtDur(s);
+  const h = Math.floor(s/3600), m = Math.round((s%3600)/60);
+  return h ? `${h} h${m ? ` ${m} min` : ""}` : `${m} min`;
+}
 
 function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 
@@ -389,9 +492,10 @@ function render(){
     <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>`;
   top += `<div class="stat"><span class="k">cache</span> ${mem.cached ?? "?"} GB</div>`;
   for (const g of (S.gpus||[])) {
-    const hot = g.util > 50;
-    top += `<div class="stat"><div class="dot ${hot?'hot':''}"></div> P100 #${g.index}
-      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W</div>`;
+    const hot = g.util > 50 || (g.temp ?? 0) > 75;
+    const crit = (g.temp ?? 0) > 85;
+    top += `<div class="stat"><div class="dot ${crit?'crit':hot?'hot':''}"></div> P100 #${g.index}
+      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W${g.temp!=null?` · ${g.temp.toFixed(0)}°C`:""}</div>`;
   }
   const e = S.engine || {};
   const apic = e.ok ? (e.loaded ? 'p-on' : 'p-load') : 'p-off';
@@ -412,10 +516,18 @@ function render(){
     const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
       `<button class="btn-go" disabled>Sin perfil</button>`;
     const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
+    // Tiempos de carga: en curso (con ETA si hay histórico) o última medida.
+    let loadinfo = "";
+    if (m.running && m.load_elapsed != null) {
+      loadinfo = `<div class="loadinfo now">cargando hace ${fmtDur(m.load_elapsed)}` +
+        (m.load_eta != null ? ` · quedan ~${fmtDur(m.load_eta)}` : "") + `</div>`;
+    } else if (m.ready && m.last_load_dur != null) {
+      loadinfo = `<div class="loadinfo">última carga: ${fmtDur(m.last_load_dur)} · hace ${fmtAgo((S.ts || Date.now()/1000) - m.last_load_ts)}</div>`;
+    }
     return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
       <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
       <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
-      ${dl}<div class="card-actions">${go}${stop}</div></div>`;
+      ${loadinfo}${dl}<div class="card-actions">${go}${stop}</div></div>`;
   }).join("");
 
   $("logname").textContent = S.active || "—";
@@ -432,8 +544,11 @@ function toast(msg){
 function askStart(id){
   const m = S.models.find(x=>x.id===id); const cur = S.active;
   $("mtitle").textContent = `Activar ${m.name}`;
+  const est = m.last_load_dur != null
+    ? `Última carga medida: <b>${fmtDur(m.last_load_dur)}</b>.`
+    : "Carga: ~1 min si la cache RAM está caliente, hasta ~10 min tras un reboot.";
   $("mbody").innerHTML = (cur ? `Se detendrá <b>${esc(cur)}</b> y el API (:8080) quedará fuera unos minutos.<br>` : "")
-    + "Carga: ~1 min si la cache RAM está caliente, hasta ~10 min tras un reboot.";
+    + est;
   pending = ()=>doAction({cmd:"start", model:id});
   $("modalbg").classList.add("open");
 }
@@ -570,6 +685,9 @@ class Handler(BaseHTTPRequestHandler):
             _, out = run_ctl("stop")
             set_message(f"modelo detenido — {out}")
         elif cmd == "start" and model in known:
+            # Hora exacta de inicio para medir la duración de la carga.
+            with _PLOCK:
+                _PEND["model"], _PEND["t"] = model, time.time()
             _, out = run_ctl("start", model)
             set_message(f"{out} (la carga tarda ~1 min en cache caliente)")
         else:
