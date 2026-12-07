@@ -495,7 +495,7 @@ function render(){
     const hot = g.util > 50 || (g.temp ?? 0) > 75;
     const crit = (g.temp ?? 0) > 85;
     top += `<div class="stat"><div class="dot ${crit?'crit':hot?'hot':''}"></div> P100 #${g.index}
-      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W${g.temp!=null?` · ${g.temp.toFixed(0)}°C`:""}</div>`;
+      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W${g.temp!=null?` · <b>${g.temp.toFixed(0)}°C</b>`:""}</div>`;
   }
   const e = S.engine || {};
   const apic = e.ok ? (e.loaded ? 'p-on' : 'p-load') : 'p-off';
