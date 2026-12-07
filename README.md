@@ -18,8 +18,11 @@ tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
   `model.json` (o `profile.json`) aparece en la UI sin tocar código ni reiniciar.
 - Botones *Activar* / *Detener* con modal de confirmación; carga y descarga en vivo.
 - Barra de progreso de descarga por tarjeta (GB de GGUF en disco).
-- Estado global: RAM (usada/cached), load average, uptime, cada GPU (`nvidia-smi`)
+- Estado global: RAM (usada/cached), load average, uptime, cada GPU (`nvidia-smi`:
+  VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C / rojo >85 °C)
   y salud del API del motor (`:8080/health`).
+- **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
+  la carga en curso y estimación al activar (ver [Tiempos de carga](#tiempos-de-carga)).
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
 
 ## Requisitos
@@ -147,6 +150,31 @@ Ejemplos en `templates/`: `model.strata.json` y `model.ink2.json`.
 > `--max-context`, la tarjeta los usa como datos reales (el nombre real del
 > modelo sale como primer chip).
 
+## Tiempos de carga
+
+Cada vez que una carga termina (el API del motor pasa a `loaded: true`), el
+switcher mide cuánto ha durado y lo guarda en `$MODELCTL_STATE_DIR/load_times.json`:
+
+```json
+{
+  "qwen4": {"ts": 1796636859.0, "dur": 302.5, "session": 1796636556.5}
+}
+```
+
+- `dur`: segundos que duró la última carga completa; `ts`: cuándo terminó;
+  `session`: marca de la sesión de carga ya cerrada (evita re-grabaciones).
+- Tarjeta **inactiva**: `última carga: <dur> · hace <ts>` — es la estimación
+  de cuánto tardará al activarla. El modal *Activar* la muestra igual.
+- Tarjeta **cargando**: `cargando hace X · quedan ~Y`; el ETA resta lo
+  transcurrido de la última medida de ese modelo (sin histórico solo sale
+  el tiempo transcurrido).
+- Si el arranque se hizo **desde la web**, la hora de inicio es exacta; si se
+  lanzó por CLI (`modelctl.sh start ...`), se aproxima con la primera
+  observación del modelo arrancando (error ~5 s, el ritmo de refresco de la UI).
+- El histórico persiste entre reinicios del switcher (bórralo para empezar de
+  cero). La primera carga tras un reboot (cache fría, la más lenta) también
+  queda registrada: es la que mejor representa el peor caso.
+
 ## `modelctl.sh` (backend)
 
 ```bash
@@ -171,7 +199,7 @@ Lanzamiento por tipo de `engine`:
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs, log |
+| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`) y log |
 | `/action` | POST | `cmd=stop` o `cmd=start&model=<id>` (form-urlencoded) |
 
 Ejemplo:
@@ -206,7 +234,8 @@ curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 ## Troubleshooting
 
 - **La carga tarda mucho.** Con cache de página caliente tarda ~1 min; tras un
-  reboot (cache fría, disco HDD) puede tardar ~10 min. Prewarm:
+  reboot (cache fría, disco HDD) puede tardar ~10 min. La duración real de tu
+  última carga aparece en la tarjeta de cada modelo. Prewarm:
   `cat ~/ai/models/<modelo>/models/*.gguf > /dev/null` antes de cambiar.
 - **Tarjeta con "falta setup".** Faltan las rutas de `ready_paths` o el
   `profile.json` (según el caso). Revisa el log de la tarjeta en el panel inferior.
