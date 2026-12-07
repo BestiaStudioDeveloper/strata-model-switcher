@@ -99,6 +99,7 @@ systemctl --user enable --now strata-switcher
 | `UI_PORT` | `8090` | Puerto de la web del switcher |
 | `BIND_HOST` | `127.0.0.1` | Interfaz de escucha de la web (si no es loopback, `UI_TOKEN` es obligatorio) |
 | `UI_TOKEN` | vacío (sin auth) | Clave de acceso a la web: cookie HttpOnly tras `/?t=<token>`, o header `X-UI-Token` |
+| `UI_NO_AUTH` | vacío (no permitido fuera de loopback) | `1` permite `BIND_HOST` no loopback **sin** token: solo en redes que consideres confiables; el arranque avisa por log |
 | `PORT` | `8080` | Puerto del API del motor |
 | `ENGINE_HOST` | `127.0.0.1` | Host del API del motor |
 | `ENGINE_DIR` | `~/ai/engine/Scream-P100` | Carpeta del motor (modelctl, run.sh) |
@@ -214,7 +215,9 @@ curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 - **La web escucha solo en `127.0.0.1` por defecto.** Si quieres exponerla a la
   LAN, `BIND_HOST` no loopback **exige** `UI_TOKEN`: el servidor se niega a
   arrancar sin clave. Autenticación por cookie HttpOnly (`/?t=<token>`) o
-  header `X-UI-Token`.
+  header `X-UI-Token`. Solo en redes que consideres totalmente confiables
+  puedes omitir el token con `UI_NO_AUTH=1` (explícito y avisado por log):
+  cualquiera con acceso a la red podría activar/detener modelos.
 - **POST `/action` valida el origen** (`Origin`/`Referer` contra `Host`):
   bloquea CSRF desde otras páginas.
 - **Los metadatos de `model.json` se escapan en el HTML** (nombre, desc, chips,

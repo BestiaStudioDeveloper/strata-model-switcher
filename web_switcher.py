@@ -39,6 +39,10 @@ UI_PORT = int(os.environ.get("UI_PORT", "8090"))
 # de loopback (ver el guard al final del archivo).
 BIND_HOST = os.environ.get("BIND_HOST", "127.0.0.1")
 UI_TOKEN = os.environ.get("UI_TOKEN", "").strip()
+# UI_NO_AUTH=1 permite exponer la web SIN token fuera de loopback (asunción de
+# red confiable). El valor por defecto sigue siendo el seguro: sin token no hay
+# forma de arrancar en una interfaz no loopback.
+UI_NO_AUTH = os.environ.get("UI_NO_AUTH", "").strip().lower() in ("1", "true", "si", "yes")
 
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
@@ -700,12 +704,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if BIND_HOST not in ("127.0.0.1", "localhost", "::1") and not UI_TOKEN:
+    if (BIND_HOST not in ("127.0.0.1", "localhost", "::1")
+            and not UI_TOKEN and not UI_NO_AUTH):
         raise SystemExit(
             "BIND_HOST no es loopback: define UI_TOKEN (clave larga y aleatoria, "
             "p.ej. `openssl rand -hex 24`) para autenticar la web, o usa "
-            "BIND_HOST=127.0.0.1.")
+            "BIND_HOST=127.0.0.1. (Excepción explícita: UI_NO_AUTH=1.)")
     server = ThreadingHTTPServer((BIND_HOST, UI_PORT), Handler)
-    print(f"Web switcher en http://{BIND_HOST}:{UI_PORT}"
-          + (" · protegida con token" if UI_TOKEN else " · sin auth (solo loopback)"))
+    if UI_TOKEN:
+        auth = " · protegida con token"
+    elif BIND_HOST in ("127.0.0.1", "localhost", "::1"):
+        auth = " · sin auth (solo loopback)"
+    else:
+        auth = " · AVISO: expuesta SIN autenticacion en la LAN (UI_NO_AUTH=1)"
+    print(f"Web switcher en http://{BIND_HOST}:{UI_PORT}" + auth)
     server.serve_forever()
