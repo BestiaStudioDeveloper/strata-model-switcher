@@ -107,6 +107,7 @@ systemctl --user enable --now strata-switcher
 | `MODELCTL_STATE_DIR` | `$ENGINE_DIR/.modelctl` | Carpeta de estado/logs |
 | `MODELS_ROOT` | `~/ai/models` | Carpeta donde se descubren modelos |
 | `CTX` | `256k` | (solo ink2) contexto al arrancar |
+| `BOOT_MODEL` | `edge0` | Modelo de arranque si no hay fichero `boot_model` ni se elige en la web |
 
 ## Descubrimiento automático de modelos
 
@@ -176,6 +177,49 @@ switcher mide cuánto ha durado y lo guarda en `$MODELCTL_STATE_DIR/load_times.j
   cero). La primera carga tras un reboot (cache fría, la más lenta) también
   queda registrada: es la que mejor representa el peor caso.
 
+## Modelo de arranque
+
+Al arrancar o reiniciar el servicio systemd, el switcher carga el modelo que
+esté marcado en **`$MODELCTL_STATE_DIR/boot_model`** (una sola línea con el id,
+p. ej. `edge0`). Si el fichero no existe o está vacío se usa `edge0` (o el valor
+de la variable `BOOT_MODEL`).
+
+**Elegirlo desde la web:** cada tarjeta tiene el botón **`arranque`** (con un ★
+en la que esté activa). Pulsarlo guarda ese modelo y el marcador de cabecera
+`arranque: <id>` lo confirma. El cambio se aplica **al próximo arranque del
+servicio** — no deja ese modelo cargado en el motor ya en marcha (para eso usa
+`Activar`).
+
+**Elegirlo por fichero** (sin web):
+
+```bash
+echo flash-next > ~/ai/engine/Scream-P100/.modelctl/boot_model
+```
+
+**Conectarlo al arranque** es un cambio *una vez* en la unidad systemd: sustituir
+el `modelctl.sh start edge0` fijo del `ExecStartPost` por el wrapper `boot_model.sh`
+(que lee el fichero elegido). A partir de ahí cambiar el modelo es solo pulsar el
+botón en la web o editar el fichero:
+
+```bash
+sudo tee /etc/systemd/system/strata-switcher.service.d/boot-model.conf >/dev/null <<'EOF'
+[Service]
+# Sustituye el "modelctl.sh start edge0" fijo por el wrapper que lee
+# el modelo elegido en .modelctl/boot_model (selector en la web).
+ExecStartPost=
+ExecStartPost=/bin/sleep 3
+ExecStartPost=/home/david/ai/engine/Scream-P100/boot_model.sh
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart strata-switcher
+```
+
+> `ExecStartPost=` (vacío) limpia primero la lista del unit principal para que
+> el antiguo `start edge0` no se acumule con el nuevo.
+
+Si el modelo elegido no existe al arrancar, `boot_model.sh` hace *fallback* a
+`edge0` para que el servicio nunca quede sin motor.
+
 ## `modelctl.sh` (backend)
 
 ```bash
@@ -201,13 +245,14 @@ Lanzamiento por tipo de `engine`:
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
 | `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`) y log |
-| `/action` | POST | `cmd=stop` o `cmd=start&model=<id>` (form-urlencoded) |
+| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>` o `cmd=set_boot&model=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya) |
 
 Ejemplo:
 
 ```bash
-curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running}'
+curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running, is_boot, boot_model}'
 curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
+curl -d 'cmd=set_boot&model=qwen4' http://localhost:8090/action   # carga qwen4 al reiniciar
 ```
 
 ## Seguridad

@@ -44,6 +44,12 @@ UI_TOKEN = os.environ.get("UI_TOKEN", "").strip()
 # forma de arrancar en una interfaz no loopback.
 UI_NO_AUTH = os.environ.get("UI_NO_AUTH", "").strip().lower() in ("1", "true", "si", "yes")
 
+# Modelo que se carga al arrancar el servicio systemd (ver boot_model.sh y el
+# selector "arranque" de la UI). Se guarda en STATE_DIR/boot_model; si no existe
+# el fichero o está vacío, se usa DEFAULT_BOOT.
+BOOT_FILE = STATE_DIR / "boot_model"
+DEFAULT_BOOT = os.environ.get("BOOT_MODEL", "edge0")
+
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
 # para strata (da nombre/chips/desc; si falta se deriva del directorio).
@@ -276,15 +282,43 @@ def track_loading(act, health):
     return data
 
 
+def read_boot_model():
+    """Id del modelo de arranque guardado; DEFAULT_BOOT si no hay fichero."""
+    try:
+        lines = BOOT_FILE.read_text(encoding="utf-8").splitlines()
+        return lines[0].strip() if lines and lines[0].strip() else DEFAULT_BOOT
+    except Exception:
+        return DEFAULT_BOOT
+
+
+def write_boot_model(model_id):
+    """Guarda el modelo de arranque. Solo acepta ids de modelos descubiertos
+    (la ruta del fichero es fija, el nombre nunca se interpola). Devuelve
+    False si el id no existe o no se pudo escribir."""
+    known = {m["id"] for m in discover_models()}
+    if model_id not in known:
+        return False
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = BOOT_FILE.with_suffix(".tmp")
+        tmp.write_text(model_id + "\n", encoding="utf-8")
+        tmp.replace(BOOT_FILE)
+        return True
+    except Exception:
+        return False
+
+
 def build_state():
     act = active_id()
     health = engine_health()
     load_times = track_loading(act, health)
+    boot = read_boot_model()
     models = []
     for m in discover_models():
         st = dict(m)
         st["ready"] = model_ready(m)
         st["running"] = (m["id"] == act)
+        st["is_boot"] = (m["id"] == boot)
         st["progress_gb"] = download_progress(m["dir"]) if not st["ready"] else 0.0
         if not st["size_gb"]:  # model.json sin tamaño: el real de los GGUF en disco
             st["size_gb"] = round(download_progress(m["dir"]), 1) or None
@@ -307,6 +341,7 @@ def build_state():
     load, up = load_uptime()
     return {
         "active": act,
+        "boot_model": boot,
         "status_line": run_ctl("status")[1],
         "engine": health,
         "mem": mem_info(),
@@ -394,6 +429,10 @@ HTML = r"""<!doctype html>
   .btn-go:hover { background:#42d99e; }
   .btn-stop { background:transparent; color:var(--red); border-color:#4a2f2f; }
   .btn-stop:hover { background:#241717; }
+  .btn-boot { background:transparent; color:var(--muted); border-color:var(--border);
+              font-size:12px; padding:6px 10px; }
+  .btn-boot:hover { color:var(--text); background:var(--panel2); }
+  .btn-boot.on { color:var(--amber); border-color:#5a4522; background:#3a2c15; font-weight:700; }
   button:disabled { opacity:.35; cursor:not-allowed; }
   .dl { font-size:12px; color:var(--amber); margin-bottom:10px; font-family:var(--mono); }
   .dlbar { height:4px; background:#1c2330; border-radius:2px; margin-top:4px; overflow:hidden; }
@@ -505,6 +544,7 @@ function render(){
   const apic = e.ok ? (e.loaded ? 'p-on' : 'p-load') : 'p-off';
   const apit = e.ok ? (e.loaded ? 'cargado' : 'cargando') : 'sin motor';
   top += `<div class="stat"><span class="k">API :${8080}</span> ${pill({t:apit, c:apic})}</div>`;
+  top += `<div class="stat"><span class="k">arranque</span> ${esc(S.boot_model||"\u2014")}</div>`;
   $("topbar").innerHTML = top;
 
   $("grid").innerHTML = S.models.map(m => {
@@ -520,6 +560,8 @@ function render(){
     const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
       `<button class="btn-go" disabled>Sin perfil</button>`;
     const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
+    // "arranque": marca este modelo como el que se carga al reiniciar el servicio.
+    const bootbtn = m.ready ? `<button class="btn-boot ${m.is_boot?"on":""}" data-boot="${esc(m.id)}">${m.is_boot?"\u2605 arranque":"arranque"}</button>` : "";
     // Tiempos de carga: en curso (con ETA si hay histórico) o última medida.
     let loadinfo = "";
     if (m.running && m.load_elapsed != null) {
@@ -531,7 +573,7 @@ function render(){
     return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
       <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
       <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
-      ${loadinfo}${dl}<div class="card-actions">${go}${stop}</div></div>`;
+      ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
   }).join("");
 
   $("logname").textContent = S.active || "—";
@@ -590,6 +632,7 @@ $("grid").addEventListener("click", (ev) => {
   const b = ev.target.closest("button");
   if (!b || b.disabled) return;
   if (b.dataset.model) askStart(b.dataset.model);
+  else if (b.dataset.boot) doAction({cmd:"set_boot", model:b.dataset.boot});
   else if (b.classList.contains("btn-stop")) askStop();
 });
 
@@ -694,6 +737,11 @@ class Handler(BaseHTTPRequestHandler):
                 _PEND["model"], _PEND["t"] = model, time.time()
             _, out = run_ctl("start", model)
             set_message(f"{out} (la carga tarda ~1 min en cache caliente)")
+        elif cmd == "set_boot" and model in known:
+            if write_boot_model(model):
+                set_message(f"modelo de arranque: {model}")
+            else:
+                set_message("no se pudo guardar el modelo de arranque")
         else:
             set_message("Acción no válida")
         self._send(200, "application/json; charset=utf-8",
