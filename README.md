@@ -5,7 +5,7 @@ activar y detener modelos, con estado en vivo de RAM, GPUs y API del motor.
 
 **Sin dependencias.** La UI es un único archivo Python con la librería estándar
 (funciona sin internet, sin CDNs) y el backend es un script bash. Diseño oscuro,
-tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
+tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el arranque automático.
 
 ![Strata Model Switcher](screenshots/switcher.png)
 
