@@ -24,6 +24,9 @@ tarjetas responsivas y botones *Activar* / *Detener* siempre anclados abajo.
 - **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
   la carga en curso y estimación al activar (ver [Tiempos de carga](#tiempos-de-carga)).
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
+- **Backups del stack desde la web**: crear y restaurar puntos de rollback
+  (engine con compilaciones, strata, venvs, perfiles) con retención automática
+  (ver [Backups](#backups-punto-de-rollback-del-stack)).
 
 ## Requisitos
 
@@ -108,6 +111,9 @@ systemctl --user enable --now strata-switcher
 | `MODELS_ROOT` | `~/ai/models` | Carpeta donde se descubren modelos |
 | `CTX` | `256k` | (solo ink2) contexto al arrancar |
 | `BOOT_MODEL` | `edge0` | Modelo de arranque si no hay fichero `boot_model` ni se elige en la web |
+| `BACKUP_DIR` | `~/ops/backups/switcher-web` | Carpeta donde el panel «Backups» guarda los backups |
+| `BACKUP_KEEP` | `5` | Cuántos backups conservar (el más nuevo primero; `0` = todos) |
+| `STRATA_DIR` | `~/ai/strata-v0.2.9` | Checkout de Strata que se incluye en los backups |
 
 ## Descubrimiento automático de modelos
 
@@ -220,6 +226,47 @@ sudo systemctl restart strata-switcher
 Si el modelo elegido no existe al arrancar, `boot_model.sh` hace *fallback* a
 `edge0` para que el servicio nunca quede sin motor.
 
+## Backups (punto de rollback del stack)
+
+El panel **«Backups»** (debajo de las tarjetas de modelos) crea y restaura
+puntos de rollback del stack de trabajo sin terminal:
+
+- **Crear backup** (~1 min, job en background; el motor puede seguir sirviendo):
+  comprime en `BACKUP_DIR/backup_<ts>/` una copia del estado completo:
+  - `ENGINE_DIR` entero — código, `.git` (rama y commits locales), compilaciones
+    `build*/`, scripts desplegados y `.modelctl/`;
+  - `STRATA_DIR` entero — servidor Strata, `.venv` y `build-vision`;
+  - el repo del switcher (esta carpeta, con su `.git`);
+  - por modelo: `profile.json*`, `model.json` y `venv/` (ink2);
+  - `meta.json` (SHAs git, modelos, fecha), la unidad systemd + drop-ins (de
+    referencia) y un `git bundle --all` del engine (copia portátil del repo).
+
+  **Los pesos de los modelos (GGUF) NO se incluyen**: son enormes y
+  re-descargables con verificación SHA-256 (`setup.sh`). Cada backup ocupa
+  ~250-500 MB según las compilaciones; se conservan los `BACKUP_KEEP` más
+  recientes y se pueden borrar desde la propia web.
+
+- **Restaurar** (modal de confirmación): detiene el motor (`modelctl.sh stop`),
+  sobrescribe los árboles con el archive (`tar -xf … -C /`), borra el estado
+  obsoleto (`active.pid`/`active.name`, para que un PID reutilizado no mate un
+  proceso inocente al próximo arranque) y vuelve a arrancar el modelo de
+  arranque del backup. El proceso web **nunca se para**: su código solo cambia
+  en disco y rige en el próximo reinicio del servicio (como cualquier deploy).
+  Si estás chateando por el modelo local, esa sesión se corta con el motor.
+
+  Restaurar las unidades de `/etc/systemd/system` **no** lo hace la web (necesita
+  sudo): cada backup guarda una copia en `systemd/` para restaurarlas a mano:
+
+  ```bash
+  sudo cp ~/ops/backups/switcher-web/<backup>/systemd/strata-switcher.service /etc/systemd/system/
+  sudo cp -r ~/ops/backups/switcher-web/<backup>/systemd/strata-switcher.service.d /etc/systemd/system/
+  sudo systemctl daemon-reload
+  ```
+
+**Qué pasa si algo sale mal a mitad de una restauración:** el job deja el error
+en el panel y el log en `job.log`… el motor queda detenido; pulsa *Activar* en
+cualquier modelo para recuperarlo, o restaura de nuevo desde un backup válido.
+
 ## `modelctl.sh` (backend)
 
 ```bash
@@ -244,8 +291,8 @@ Lanzamiento por tipo de `engine`:
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`) y log |
-| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>` o `cmd=set_boot&model=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya) |
+| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log y `backups` (job en curso + lista) |
+| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes` o `cmd=delete_backup&backup=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `restore` exige `confirm=yes` |
 
 Ejemplo:
 
@@ -253,6 +300,8 @@ Ejemplo:
 curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running, is_boot, boot_model}'
 curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 curl -d 'cmd=set_boot&model=qwen4' http://localhost:8090/action   # carga qwen4 al reiniciar
+curl -d 'cmd=backup' http://localhost:8090/action                  # crea un backup (job ~1 min)
+curl -d 'cmd=restore&backup=backup_20261217_090000&confirm=yes' http://localhost:8090/action
 ```
 
 ## Seguridad
@@ -265,6 +314,10 @@ curl -d 'cmd=set_boot&model=qwen4' http://localhost:8090/action   # carga qwen4 
   cualquiera con acceso a la red podría activar/detener modelos.
 - **POST `/action` valida el origen** (`Origin`/`Referer` contra `Host`):
   bloquea CSRF desde otras páginas.
+- **El panel «Backups» hereda la auth de la web**: con `UI_NO_AUTH=1` en una
+  interfaz LAN, cualquiera de la red puede crear/restaurar/borrar backups.
+  Restaurar exige además `confirm=yes` y modal explícito en la UI, pero si
+  expones la web sin token asume ese riesgo (o pon `UI_TOKEN`).
 - **Los metadatos de `model.json` se escapan en el HTML** (nombre, desc, chips,
   id): un `model.json` malicioso no puede ejecutar JS en tu navegador.
 - **`modelctl.sh` valida el nombre del modelo** antes de usarlo (rechaza

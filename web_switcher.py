@@ -10,6 +10,7 @@ Solo stdlib; el HTML no usa CDN (funciona sin internet).
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -54,6 +55,15 @@ DEFAULT_BOOT = os.environ.get("BOOT_MODEL", "edge0")
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
 # para strata (da nombre/chips/desc; si falta se deriva del directorio).
 MODELS_ROOT = os.environ.get("MODELS_ROOT", str(Path.home() / "ai" / "models"))
+
+# Backups desde la web (panel «Backups»):
+#   BACKUP_DIR   carpeta donde se guardan los backups      [~/ops/backups/switcher-web]
+#   BACKUP_KEEP  cuántos backups conservar, el más nuevo primero [5] (0 = todos)
+#   STRATA_DIR   checkout de Strata que se incluye         [~/ai/strata-v0.2.9]
+BACKUP_DIR = Path(os.environ.get("BACKUP_DIR",
+                                 str(Path.home() / "ops" / "backups" / "switcher-web")))
+BACKUP_KEEP = int(os.environ.get("BACKUP_KEEP", "5"))
+STRATA_DIR = Path(os.environ.get("STRATA_DIR", str(Path.home() / "ai" / "strata-v0.2.9")))
 
 
 def discover_models():
@@ -308,6 +318,222 @@ def write_boot_model(model_id):
         return False
 
 
+# --- Backups desde la web (punto de rollback del stack) ---------------------
+# El panel «Backups» crea y restaura puntos de rollback del stack de trabajo
+# sin terminal:
+#
+#   Crear   comprime en BACKUP_DIR/backup_<ts>/ (data.tar.zst + meta.json +
+#           systemd/ + Scream-P100.bundle). Tarda ~1 min y corre como job en
+#           background: el motor puede seguir sirviendo mientras tanto.
+#   Restaurar  detiene el motor (modelctl.sh stop), sobrescribe los árboles
+#           con el archive y vuelve a arrancar el modelo de arranque. El
+#           proceso web NUNCA se para: su código solo cambia en disco (hace
+#           efecto en el próximo reinicio del servicio, como cualquier deploy).
+#
+# data.tar.zst lleva (rutas absolutas): ENGINE_DIR completo (código, .git,
+# build*, .modelctl), STRATA_DIR completo (servidor, .venv, build-vision), la
+# carpeta de este script (repo del switcher) y, por modelo: profile.json*,
+# model.json y venv/ (ink2). Los pesos de los modelos (GGUF) NO se incluyen:
+# son enormes y re-descargables con verificación (setup.sh). Las unidades de
+# systemd se guardan de referencia: restaurar /etc requiere sudo y la web no
+# lo usa. La retención borra los backups más viejos de BACKUP_KEEP.
+
+_BACKUP_NAME_RE = re.compile(r"^backup_\d{8}_\d{6}$")
+_JOB: dict = {"running": False, "phase": "", "started": None, "error": None}
+_JOBLOCK = threading.Lock()
+
+
+def _job_set(**kw):
+    with _JOBLOCK:
+        _JOB.update(kw)
+
+
+def _job_busy():
+    with _JOBLOCK:
+        return _JOB["running"]
+
+
+def _git_head(path):
+    try:
+        out = subprocess.run(["git", "-C", str(path), "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _backup_members():
+    """Rutas absolutas que entran en el backup (existentes, sin duplicadas)."""
+    seen, out = set(), []
+    for p in (ENGINE_DIR, STRATA_DIR, Path(__file__).resolve().parent):
+        rp = os.path.realpath(str(p))
+        if p.exists() and rp not in seen:
+            seen.add(rp)
+            out.append(str(p))
+    for m in discover_models():
+        d = Path(m["dir"])
+        for f in sorted(d.glob("profile.json*")):
+            out.append(str(f))
+        mf = d / "model.json"
+        if mf.exists():
+            out.append(str(mf))
+        if (d / "venv").is_dir():
+            out.append(str(d / "venv"))
+    return out
+
+
+def _list_backups():
+    out = []
+    try:
+        entries = sorted(BACKUP_DIR.iterdir(), reverse=True)
+    except Exception:
+        return out
+    for d in entries:
+        if not d.is_dir() or not _BACKUP_NAME_RE.match(d.name):
+            continue
+        try:
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        data = d / "data.tar.zst"
+        out.append({
+            "id": d.name,
+            "created": meta.get("created", ""),
+            "size_mb": round(data.stat().st_size / 1e6, 1) if data.exists() else 0.0,
+            "engine_head": meta.get("engine_head") or "",
+            "has_data": data.exists(),
+        })
+    return out
+
+
+def _prune_backups():
+    """Conserva los BACKUP_KEEP más recientes (el nombre lleva el timestamp)."""
+    if BACKUP_KEEP <= 0:
+        return
+    names = sorted((d.name for d in BACKUP_DIR.iterdir()
+                    if d.is_dir() and _BACKUP_NAME_RE.match(d.name)), reverse=True)
+    for old in names[BACKUP_KEEP:]:
+        shutil.rmtree(BACKUP_DIR / old, ignore_errors=True)
+
+
+def _do_backup():
+    try:
+        bk = BACKUP_DIR / ("backup_" + time.strftime("%Y%m%d_%H%M%S"))
+        bk.mkdir(parents=True)
+        _job_set(phase="preparando metadatos")
+        sysd = bk / "systemd"
+        sysd.mkdir()
+        unit = Path("/etc/systemd/system/strata-switcher.service")
+        if unit.exists():
+            shutil.copy2(unit, sysd / unit.name)
+        dropin = unit.parent / (unit.name + ".d")
+        if dropin.is_dir():
+            shutil.copytree(dropin, sysd / dropin.name)
+        if (ENGINE_DIR / ".git").exists():  # copia portátil del repo (complemento)
+            try:
+                subprocess.run(["git", "-C", str(ENGINE_DIR), "bundle", "create",
+                                str(bk / "Scream-P100.bundle"), "--all"],
+                               capture_output=True, text=True, timeout=180)
+            except Exception:
+                pass  # el bundle es complemento; si falla, no rompe el backup
+        meta = {
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "host": os.uname().nodename,
+            "engine_head": _git_head(ENGINE_DIR),
+            "strata_head": _git_head(STRATA_DIR),
+            "switcher_head": _git_head(Path(__file__).resolve().parent),
+            "models": [m["id"] for m in discover_models()],
+            "note": "engine+builds+strata+venvs+profiles+systemd+bundle (sin GGUF)",
+        }
+        (bk / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                      encoding="utf-8")
+        _job_set(phase="comprimiendo")
+        with open(bk / "job.log", "wb") as lf:
+            rc = subprocess.run(
+                ["tar", "-I", "zstd -T4 -3", "-cf", str(bk / "data.tar.zst"),
+                 "--warning=no-file-changed", *_backup_members()],
+                stdout=lf, stderr=subprocess.STDOUT, timeout=7200).returncode
+        # rc=1: ficheros cambiaron mientras se leían (logs del motor en
+        # servicio) — tolerable, el archive sigue siendo válido.
+        data = bk / "data.tar.zst"
+        if rc not in (0, 1) or not data.exists() or data.stat().st_size < 1000:
+            raise RuntimeError(f"tar rc={rc}, ver {bk / 'job.log'}")
+        meta["data_bytes"] = data.stat().st_size
+        (bk / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1),
+                                      encoding="utf-8")
+        _prune_backups()
+        set_message(f"backup {bk.name} creado ({meta['data_bytes'] / 1e6:.0f} MB)")
+        _job_set(running=False, phase="", error=None)
+    except Exception as e:
+        set_message(f"backup falló: {e}")
+        _job_set(running=False, phase="", error=str(e))
+
+
+def _do_restore(name):
+    try:
+        if not _BACKUP_NAME_RE.match(name or ""):
+            raise RuntimeError("id de backup inválido")
+        bk = BACKUP_DIR / name
+        data = bk / "data.tar.zst"
+        if not data.exists():
+            raise RuntimeError(f"{name} no tiene archive")
+        _job_set(phase="deteniendo motor")
+        run_ctl("stop")
+        _job_set(phase="restaurando ficheros")
+        p = subprocess.run(["tar", "-I", "zstd", "-xf", str(data), "-C", "/"],
+                           capture_output=True, text=True, timeout=7200)
+        if p.returncode != 0:
+            raise RuntimeError(f"tar rc={p.returncode}: {(p.stdout + p.stderr).strip()[-300:]}")
+        # Estado obsoleto del backup: un PID reutilizado haría que el próximo
+        # stop_current matara un proceso inocente. start lo reescribe nuevo.
+        for f in ("active.pid", "active.name"):
+            try:
+                (STATE_DIR / f).unlink()
+            except OSError:
+                pass
+        _job_set(phase="arrancando motor")
+        boot = read_boot_model()  # ya restaurado desde el backup
+        known = {m["id"] for m in discover_models()}
+        if boot not in known:
+            boot = DEFAULT_BOOT
+        with _PLOCK:
+            _PEND["model"], _PEND["t"] = boot, time.time()
+        _, out = run_ctl("start", boot)
+        set_message(f"backup {name} restaurado — {out}")
+        _job_set(running=False, phase="", error=None)
+    except Exception as e:
+        set_message(f"restauración falló: {e}")
+        _job_set(running=False, phase="", error=str(e))
+
+
+def start_backup_job():
+    with _JOBLOCK:
+        if _JOB["running"]:
+            return False
+        _JOB.update(running=True, phase="preparando", started=time.time(), error=None)
+    threading.Thread(target=_do_backup, daemon=True).start()
+    return True
+
+
+def start_restore_job(name):
+    with _JOBLOCK:
+        if _JOB["running"]:
+            return False
+        _JOB.update(running=True, phase="deteniendo motor", started=time.time(), error=None)
+    threading.Thread(target=_do_restore, args=(name,), daemon=True).start()
+    return True
+
+
+def delete_backup(name):
+    if not _BACKUP_NAME_RE.match(name or ""):
+        return False
+    d = BACKUP_DIR / name
+    if not d.is_dir():
+        return False
+    shutil.rmtree(d, ignore_errors=True)
+    return not d.exists()
+
+
 def build_state():
     act = active_id()
     health = engine_health()
@@ -350,6 +576,8 @@ def build_state():
         "uptime_h": up,
         "models": models,
         "log": log,
+        "backups": {"job": dict(_JOB), "list": _list_backups(),
+                    "dir": str(BACKUP_DIR), "keep": BACKUP_KEEP},
         "message": take_message(),
         "ts": time.time(),
     }
@@ -455,6 +683,14 @@ HTML = r"""<!doctype html>
   .modal h3 { margin:0 0 10px; font-size:17px; }
   .modal p { font-size:13px; color:var(--muted); margin:0 0 18px; }
   .modal .card-actions { justify-content:flex-end; }
+    .bkjob { padding:9px 16px 0; font:12px/1.5 var(--mono); color:var(--amber); }
+  #bkerr { padding:9px 16px 0; font:12px/1.5 var(--mono); color:var(--red); }
+  .bkrow { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+           padding:8px 16px; border-top:1px solid var(--border); font-size:12px; }
+  .bkname { font-family:var(--mono); }
+  .bkmeta { color:var(--muted); font:11px/1.5 var(--mono); }
+  .bkbtns { margin-left:auto; display:flex; gap:6px; }
+  .bkbtns button { font-size:11px; padding:4px 10px; }
   footer { margin-top:28px; font-size:12px; color:#5c6674; text-align:center; }
   footer .sig { margin-top:6px; }
   footer a { color:var(--accent); text-decoration:none; display:inline-flex; align-items:center; gap:5px; }
@@ -479,6 +715,14 @@ HTML = r"""<!doctype html>
   </header>
   <div class="topbar" id="topbar"></div>
   <div class="grid" id="grid"></div>
+  <div class="logwrap" style="margin-top:16px">
+    <div class="loghead"><span class="k">Backups — <span id="bkdir">—</span> · conservando <span id="bkkeep">—</span></span>
+      <button class="btn-boot" id="bknew">＋ Crear backup</button>
+    </div>
+    <div id="bkjob" style="display:none"></div>
+    <div id="bkerr" style="display:none"></div>
+    <div id="bklist"></div>
+  </div>
   <div class="logwrap">
     <div class="loghead"><span class="k">Log — <span id="logname">—</span></span>
       <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
@@ -576,6 +820,7 @@ function render(){
       ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
   }).join("");
 
+  renderBackups();
   $("logname").textContent = S.active || "—";
   const el = $("log"); const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
   el.textContent = S.log || "(sin log)";
@@ -602,6 +847,42 @@ function askStop(){
   $("mtitle").textContent = `Detener ${S.active || "el motor"}`;
   $("mbody").textContent = "El API (:8080) dejará de responder hasta que se active un modelo.";
   pending = ()=>doAction({cmd:"stop"});
+  $("modalbg").classList.add("open");
+}
+
+function renderBackups(){
+  const B = S.backups || {}, j = B.job || {};
+  $("bkdir").textContent = B.dir || "—";
+  $("bkkeep").textContent = B.keep > 0 ? B.keep : "todos";
+  const jEl = $("bkjob"), eEl = $("bkerr");
+  if (j.running) {
+    jEl.style.display = "block";
+    jEl.textContent = `\u23f3 ${j.phase || "trabajando"}${j.started ? " · " + fmtAgo(S.ts - j.started) : ""}…`;
+  } else { jEl.style.display = "none"; }
+  if (j.error && !j.running) { eEl.style.display = "block"; eEl.textContent = "último job falló: " + j.error; }
+  else { eEl.style.display = "none"; }
+  $("bknew").disabled = !!j.running;
+  const list = B.list || [];
+  $("bklist").innerHTML = list.length ? list.map(b => {
+    const ago = b.created ? fmtAgo(S.ts - new Date(b.created).getTime()/1000) : "";
+    return `<div class="bkrow"><span class="bkname">${esc(b.id)}</span>
+      <span class="bkmeta">${b.size_mb} MB · engine ${esc(b.engine_head || "?")}${ago ? " · " + ago : ""}</span>
+      <span class="bkbtns">
+        <button class="btn-stop" data-bkrestore="${esc(b.id)}"${b.has_data ? "" : " disabled"}>Restaurar</button>
+        <button class="btn-boot" data-bkdel="${esc(b.id)}">Borrar</button>
+      </span></div>`;
+  }).join("") : `<div class="bkrow"><span class="bkmeta">Aún no hay backups — «Crear backup» comprime el stack de trabajo completo (engine, strata, venv, perfiles).</span></div>`;
+}
+function askRestore(id){
+  $("mtitle").textContent = `Restaurar ${id}`;
+  $("mbody").innerHTML = `Se <b>detendrá</b> el motor activo (las chats en curso se pierden) y se <b>sobrescribirán</b> los árboles con el backup: engine, strata, venv y perfiles.<br>Esta web sigue viva con su código en memoria; el código nuevo rige en el próximo reinicio del servicio.`;
+  pending = ()=>doAction({cmd:"restore", backup:id, confirm:"yes"});
+  $("modalbg").classList.add("open");
+}
+function askDelete(id){
+  $("mtitle").textContent = `Borrar ${id}`;
+  $("mbody").textContent = "Se elimina el backup y su archive permanentemente.";
+  pending = ()=>doAction({cmd:"delete_backup", backup:id});
   $("modalbg").classList.add("open");
 }
 $("mcancel").onclick = ()=>{ $("modalbg").classList.remove("open"); pending=null; };
@@ -634,6 +915,15 @@ $("grid").addEventListener("click", (ev) => {
   if (b.dataset.model) askStart(b.dataset.model);
   else if (b.dataset.boot) doAction({cmd:"set_boot", model:b.dataset.boot});
   else if (b.classList.contains("btn-stop")) askStop();
+});
+
+// Panel de backups: crear + restaurar/borrar por backup (con modal).
+$("bknew").onclick = ()=>doAction({cmd:"backup"});
+$("bklist").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button");
+  if (!b || b.disabled) return;
+  if (b.dataset.bkrestore) askRestore(b.dataset.bkrestore);
+  else if (b.dataset.bkdel) askDelete(b.dataset.bkdel);
 });
 
 render(); setInterval(refresh, 5000);
@@ -742,6 +1032,27 @@ class Handler(BaseHTTPRequestHandler):
                 set_message(f"modelo de arranque: {model}")
             else:
                 set_message("no se pudo guardar el modelo de arranque")
+        elif cmd == "backup":
+            if start_backup_job():
+                set_message("backup iniciado — tarda ~1 min")
+            else:
+                set_message("ya hay un job en curso")
+        elif cmd == "restore":
+            bid = data.get("backup", [""])[0]
+            if data.get("confirm", [""])[0] != "yes":
+                set_message("restaurar requiere confirm=yes")
+            elif start_restore_job(bid):
+                set_message(f"restaurando {bid} — el motor se reiniciará")
+            else:
+                set_message("ya hay un job en curso")
+        elif cmd == "delete_backup":
+            bid = data.get("backup", [""])[0]
+            if _job_busy():
+                set_message("ya hay un job en curso")
+            elif delete_backup(bid):
+                set_message(f"backup {bid} borrado")
+            else:
+                set_message("backup no encontrado o id inválido")
         else:
             set_message("Acción no válida")
         self._send(200, "application/json; charset=utf-8",
