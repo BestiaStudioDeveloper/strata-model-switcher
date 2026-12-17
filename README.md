@@ -226,6 +226,46 @@ sudo systemctl restart strata-switcher
 Si el modelo elegido no existe al arrancar, `boot_model.sh` hace *fallback* a
 `edge0` para que el servicio nunca quede sin motor.
 
+**Arranque idempotente:** si el modelo elegido ya está `ACTIVE` cuando el
+servicio arranca, `boot_model.sh` lo deja estar y no lo relanza (`--dry-run`
+imprime la decisión sin actuar). Reiniciar la web no corta el motor — ver
+[Reiniciar la web sin cortar el motor](#reiniciar-la-web-sin-cortar-el-motor).
+Para forzar una recarga del mismo modelo usa *Activar*.
+
+## Reiniciar la web sin cortar el motor
+
+El motor (`server.py` + `strata-split-2` + `strata-vision`) lo lanza
+`modelctl.sh` como proceso hijo de la web, así que acaba en el mismo cgroup
+de la unidad `strata-switcher.service`: con el `KillMode=mixed` por defecto,
+un `systemctl restart` lo mataba junto con la web (y cortaba los chats en
+curso). Dos cambios separan sus ciclos de vida:
+
+1. **Drop-in [`systemd/kill-mode.conf`](systemd/kill-mode.conf)**
+   (`KillMode=process`): al parar o reiniciar la unidad, systemd señala SOLO
+   al proceso principal (la web); el resto del cgroup — el motor — se queda.
+2. **`boot_model.sh` idempotente**: si el modelo de arranque ya está
+   `ACTIVE`, el `ExecStartPost` no lo relanza.
+
+Con los dos, `sudo systemctl restart strata-switcher` reinicia solo la web
+(~5 s): el motor sigue sirviendo y los chats no se cortan. Desplegar código
+web nuevo deja de ser un evento disruptivo.
+
+```bash
+sudo cp systemd/kill-mode.conf /etc/systemd/system/strata-switcher.service.d/
+sudo systemctl daemon-reload                 # no hace falta reiniciar el servicio
+systemctl show strata-switcher -p KillMode   # -> KillMode=process
+```
+
+A tener en cuenta:
+
+- `systemctl stop strata-switcher` **también deja el motor vivo**: seguirá
+  sirviendo `:8080` (como proceso huérfano). Para pararlo, usa *Detener* en
+  la web o `modelctl.sh stop`.
+- Si la web no llega a arrancar (p.ej. un error de sintaxis en código nuevo),
+  el motor seguirá sirviendo `:8080`: la API sobrevive aunque caiga la UI.
+- Reiniciar ya **no** recarga el modelo: para aplicar cambios de un perfil,
+  usa *Activar* sobre ese modelo.
+
 ## Backups (punto de rollback del stack)
 
 El panel **«Backups»** (debajo de las tarjetas de modelos) crea y restaura
