@@ -43,6 +43,22 @@ start_cmd() {
       # to ink2_server.py itself (its default is 127.0.0.1), so no --host here
       exec bash engine-inkling2/run.sh "$dir" "${CTX:-256k}" "$PORT"
       ;;
+    m5n)
+      # m5n: servidor propio (OpenAI-compatible): run_server.sh arranca el motor
+      # (m5n --serve) y el tokenizer (m5n_tok); los expertos se anclan en RAM (~52 GB).
+      exec env PY="$dir/venv/bin/python" \
+        bash engine-m5n/serve/run_server.sh \
+        --model "$dir/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" \
+        --mmproj "$dir/models/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" \
+        --alias mistral5-nano --host "$HOST" --port "$PORT" -c "${M5N_CTX:-131072}"
+      ;;
+    mg)
+      # mg: servidor propio; el modelo entero vive en VRAM (hasta 1M de ctx cabe en las tarjetas).
+      exec env PY="$dir/venv/bin/python" \
+        bash engine-mg/serve/run_server.sh \
+        --model "$dir/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
+        --alias muse-glimmer-1.5 --host "$HOST" --port "$PORT" -c "${MG_CTX:-262144}"
+      ;;
     *)
       exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
       ;;
@@ -90,7 +106,7 @@ case "${1:-status}" in
     echo "STOPPED"
     ;;
   start|switch)
-    name="${2:?Uso: $0 start <flash-next|edge0|ink2>}"
+    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|m5n|muse-glimmer>}"
     # El nombre va a rutas y a un subshell: rechazar slashes y comillas, y
     # exigir que exista el modelo ANTES de tocar el sistema de archivos.
     case "$name" in
