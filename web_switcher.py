@@ -51,6 +51,12 @@ UI_NO_AUTH = os.environ.get("UI_NO_AUTH", "").strip().lower() in ("1", "true", "
 BOOT_FILE = STATE_DIR / "boot_model"
 DEFAULT_BOOT = os.environ.get("BOOT_MODEL", "edge0")
 
+# Vista de la UI que el usuario elige en la web (menú «Vista» de la barra
+# superior). Se guarda en STATE_DIR/ui_view; ausente o desconocida → tarjetas.
+VIEW_FILE = STATE_DIR / "ui_view"
+UI_VIEWS = ("cards", "grouped", "table", "mini")
+DEFAULT_VIEW = "cards"
+
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
 # para strata (da nombre/chips/desc; si falta se deriva del directorio).
@@ -318,6 +324,29 @@ def write_boot_model(model_id):
         return False
 
 
+def read_ui_view():
+    """Vista de la UI guardada; DEFAULT_VIEW si no hay fichero o es inválida."""
+    try:
+        v = VIEW_FILE.read_text(encoding="utf-8").strip()
+        return v if v in UI_VIEWS else DEFAULT_VIEW
+    except Exception:
+        return DEFAULT_VIEW
+
+
+def write_ui_view(view):
+    """Guarda la vista elegida para la UI. False si no es una vista conocida."""
+    if view not in UI_VIEWS:
+        return False
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = VIEW_FILE.with_suffix(".tmp")
+        tmp.write_text(view + "\n", encoding="utf-8")
+        tmp.replace(VIEW_FILE)
+        return True
+    except Exception:
+        return False
+
+
 # --- Backups desde la web (punto de rollback del stack) ---------------------
 # El panel «Backups» crea y restaura puntos de rollback del stack de trabajo
 # sin terminal:
@@ -568,6 +597,7 @@ def build_state():
     return {
         "active": act,
         "boot_model": boot,
+        "view": read_ui_view(),
         "status_line": run_ctl("status")[1],
         "engine": health,
         "mem": mem_info(),
@@ -702,6 +732,70 @@ HTML = r"""<!doctype html>
   /* línea de tiempos de carga en cada tarjeta (última carga / carga en curso) */
   .loadinfo { font:11px/1.5 var(--mono); color:var(--muted); margin:0 0 9px; }
   .loadinfo.now { color:var(--amber); }
+  /* Pestañas Modelos/Vistas + selector de vista en la barra superior */
+  .tabs { display:flex; gap:4px; margin:2px 0 16px; border-bottom:1px solid var(--border); }
+  .tab { background:transparent; color:var(--muted); border:none; border-bottom:2px solid transparent;
+         border-radius:0; padding:8px 14px; font-size:14px; font-weight:600; }
+  .tab:hover { color:var(--text); }
+  .tab.on { color:var(--accent); border-bottom-color:var(--accent); }
+  .viewsel { font:inherit; font-size:12px; background:var(--panel2); color:var(--text);
+             border:1px solid var(--border); border-radius:7px; padding:4px 6px; }
+  /* Vista «Agrupada por motor» */
+  .gsec { margin-bottom:18px; }
+  .ghead { display:flex; align-items:center; gap:8px; font-size:12px; font-weight:700;
+           color:var(--muted); text-transform:uppercase; letter-spacing:.6px;
+           padding:6px 2px; cursor:pointer; user-select:none; }
+  .ghead:hover { color:var(--text); }
+  .ghead .cnt { font-weight:400; text-transform:none; }
+  /* Vista «Tabla compacta» */
+  .mtable { width:100%; border-collapse:collapse; background:var(--panel);
+            border:1px solid var(--border); border-radius:14px; font-size:13px; }
+  .mtable th { text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.5px;
+               color:var(--muted); padding:9px 12px; border-bottom:1px solid var(--border);
+               background:var(--panel2); }
+  .mtable td { padding:8px 12px; border-bottom:1px solid var(--border); vertical-align:middle; }
+  .mtable tr:last-child td { border-bottom:none; }
+  .mtable tr.running td { background:rgba(53,192,138,.05); }
+  .mtable .tname { font-weight:700; }
+  .mtable .tquant { font-size:11px; color:var(--muted); }
+  .tchip { font-size:10px; padding:1px 7px; border-radius:99px; border:1px solid var(--border);
+           color:#b9c4d1; background:var(--panel2); margin-right:4px; white-space:nowrap; }
+  .mtable .tact { display:flex; gap:6px; justify-content:flex-end; }
+  .mtable .tact button { font-size:11px; padding:4px 10px; }
+  /* Vista «Mini» */
+  .miniwrap { background:var(--panel); border:1px solid var(--border); border-radius:14px; overflow:hidden; }
+  .minirow { display:flex; align-items:center; gap:10px; padding:7px 14px;
+             border-bottom:1px solid var(--border); font-size:13px; }
+  .minirow:last-child { border-bottom:none; }
+  .minirow.running { background:rgba(53,192,138,.05); }
+  .minirow .mname { font-weight:700; }
+  .minirow .meng { font:11px var(--mono); color:var(--muted); }
+  .minirow .mact { margin-left:auto; display:flex; gap:6px; }
+  .minirow .mact button { font-size:11px; padding:3px 10px; }
+  /* Pestaña «Vistas»: galería con previsualización de cada vista */
+  .vgallery { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+  @media (max-width:900px){ .vgallery{grid-template-columns:1fr} }
+  .vpanel { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:16px; }
+  .vpanel.cur { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent-dim); }
+  .vhead { display:flex; align-items:center; gap:10px; margin-bottom:6px; flex-wrap:wrap; }
+  .vhead b { font-size:15px; }
+  .vuse { margin-left:auto; font-size:12px; padding:6px 12px; }
+  .vdesc { font-size:12px; color:var(--muted); margin-bottom:12px; min-height:34px; }
+  .vprev { background:var(--panel2); border:1px solid var(--border); border-radius:10px;
+           padding:10px; min-height:110px; }
+  .pv-card { background:var(--panel); border:1px solid var(--border); border-radius:10px;
+             padding:9px 11px; }
+  .pv-card.running { border-color:var(--accent); }
+  .pv-card .name { font-size:13px; }
+  .pv-card .quant { font-size:11px; }
+  .pv-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
+  .pv-gh { font-size:10px; text-transform:uppercase; letter-spacing:.6px; color:var(--muted);
+           margin:7px 0 5px; }
+  .pv-gh:first-child { margin-top:0; }
+  .pv-row { display:flex; align-items:center; gap:8px; font-size:12px; padding:5px 2px;
+            border-bottom:1px solid var(--border); }
+  .pv-row:last-child { border-bottom:none; }
+  .pv-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
   @media (max-width:620px){ .grid{grid-template-columns:1fr} .wrap{padding:14px 12px 30px}
     .stat{font-size:12px;padding:7px 10px} .bar{width:64px} .logo{font-size:17px} }
 </style>
@@ -714,6 +808,11 @@ HTML = r"""<!doctype html>
     <div class="host" id="hostline"></div>
   </header>
   <div class="topbar" id="topbar"></div>
+  <div class="tabs" id="tabs">
+    <button class="tab on" data-tab="modelos">Modelos</button>
+    <button class="tab" data-tab="vistas">Vistas</button>
+  </div>
+  <div id="tab-modelos">
   <div class="grid" id="grid"></div>
   <div class="logwrap" style="margin-top:16px">
     <div class="loghead"><span class="k">Backups — <span id="bkdir">—</span> · conservando <span id="bkkeep">—</span></span>
@@ -728,6 +827,14 @@ HTML = r"""<!doctype html>
       <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
     </div>
     <pre id="log"></pre>
+  </div>
+  </div>
+  <div id="tab-vistas" style="display:none">
+    <p style="font-size:13px;color:var(--muted);margin:2px 0 16px">
+      Todas las formas de mostrar los modelos de la pantalla principal: los mismos
+      datos, cuatro presentaciones. La vista elegida se guarda en el servidor y se
+      usa en la pestaña «Modelos» (también cambia desde el menú «Vista» de arriba).</p>
+    <div class="vgallery" id="vgallery"></div>
   </div>
   <footer>modelctl.sh · API del modelo en :8080 · actualización cada 5 s
     <div class="sig">Hecho por <a href="https://github.com/BestiaStudioDeveloper" target="_blank" rel="noopener" title="GitHub de BestiaStudioDeveloper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>BestiaStudioDeveloper</a></div>
@@ -771,6 +878,148 @@ function fmtAgo(s){
 
 function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 
+// --- Sistema de vistas -------------------------------------------------------
+// Cuatro presentaciones de los mismos modelos (menú «Vista» de la barra
+// superior + pestaña «Vistas» con galería). La preferencia se guarda en el
+// servidor (cmd=set_view → STATE_DIR/ui_view) y llega en S.view.
+const VIEWS = [
+  {id:"cards",   name:"Tarjetas",           desc:"La vista de siempre: tarjetas completas con descripción, chips y tiempos de carga. Cómoda con pocos modelos."},
+  {id:"grouped", name:"Agrupada por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg). Ordena la pantalla cuando se acumulan modelos."},
+  {id:"table",   name:"Tabla compacta",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
+  {id:"mini",    name:"Mini",               desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
+];
+const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer"};
+const ENGINE_ORDER = ["strata","ink2","m5n","mg"];
+const collapsedEngines = new Set();
+let curTab = "modelos";
+
+function stateOf(m){
+  const e = S.engine || {};
+  if (!m.ready) return {badge: pill({t:"falta setup", c:"p-warn"}), stt:"", dotc:"#39424f"};
+  if (m.running && e.ok && e.loaded) return {badge: pill({t:"cargado", c:"p-on"}), stt:"running", dotc:"var(--accent)"};
+  if (m.running) return {badge: pill({t:"cargando", c:"p-load"}), stt:"running", dotc:"var(--amber)"};
+  return {badge: pill({t:"inactivo", c:"p-off"}), stt:"", dotc:"#39424f"};
+}
+
+function cardHTML(m){
+  const {badge, stt} = stateOf(m);
+  const chips = [...m.chips];
+  if (m.model_name) chips.unshift(m.model_name);
+  const dl = (!m.ready && m.progress_gb > 0 && m.size_gb) ?
+    `<div class="dl">descargando ${m.progress_gb} / ${m.size_gb} GB<div class="dlbar"><i style="width:${(m.progress_gb/m.size_gb*100).toFixed(1)}%"></i></div></div>` : "";
+  const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
+    `<button class="btn-go" disabled>Sin perfil</button>`;
+  const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
+  // "arranque": marca este modelo como el que se carga al reiniciar el servicio.
+  const bootbtn = m.ready ? `<button class="btn-boot ${m.is_boot?"on":""}" data-boot="${esc(m.id)}">${m.is_boot?"\u2605 arranque":"arranque"}</button>` : "";
+  // Tiempos de carga: en curso (con ETA si hay histórico) o última medida.
+  let loadinfo = "";
+  if (m.running && m.load_elapsed != null) {
+    loadinfo = `<div class="loadinfo now">cargando hace ${fmtDur(m.load_elapsed)}` +
+      (m.load_eta != null ? ` · quedan ~${fmtDur(m.load_eta)}` : "") + `</div>`;
+  } else if (m.ready && m.last_load_dur != null) {
+    loadinfo = `<div class="loadinfo">última carga: ${fmtDur(m.last_load_dur)} · hace ${fmtAgo((S.ts || Date.now()/1000) - m.last_load_ts)}</div>`;
+  }
+  return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
+    <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
+    <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
+    ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
+}
+
+function groupedHTML(){
+  const by = {};
+  for (const m of S.models) { const k = m.engine || "?"; (by[k] = by[k] || []).push(m); }
+  const keys = ENGINE_ORDER.filter(k=>by[k])
+    .concat(Object.keys(by).filter(k=>!ENGINE_ORDER.includes(k)).sort());
+  return keys.map(k => {
+    const off = collapsedEngines.has(k);
+    return `<div class="gsec"><div class="ghead" data-gsec="${esc(k)}">${off?"&#9656;":"&#9662;"} ${esc(ENGINE_LABELS[k]||k)} <span class="cnt">(${by[k].length})</span></div>` +
+      (off ? "" : `<div class="grid">${by[k].map(cardHTML).join("")}</div>`) + `</div>`;
+  }).join("");
+}
+
+function tableHTML(){
+  const rows = S.models.map(m => {
+    const {badge, stt} = stateOf(m);
+    const chips = (m.chips||[]).slice(0,2).map(c=>`<span class="tchip">${esc(c)}</span>`).join("");
+    const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` : `<button class="btn-go" disabled>Sin perfil</button>`;
+    const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
+    const boot = m.ready ? `<button class="btn-boot ${m.is_boot?"on":""}" data-boot="${esc(m.id)}" title="modelo de arranque">${m.is_boot?"\u2605":"\u2606"}</button>` : "";
+    return `<tr class="${stt}"><td><div class="tname">${esc(m.name)}</div><div class="tquant">${esc(m.quant)}</div></td>` +
+      `<td><span class="chip">${esc(m.engine||"?")}</span></td><td>${badge}</td><td>${chips}</td>` +
+      `<td style="text-align:right;color:var(--muted);white-space:nowrap">${m.size_gb?esc(m.size_gb)+" GB":"—"}</td>` +
+      `<td><div class="tact">${go}${stop}${boot}</div></td></tr>`;
+  }).join("");
+  return `<table class="mtable"><thead><tr><th>Modelo</th><th>Motor</th><th>Estado</th><th>Chips</th><th style="text-align:right">Tamaño</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function miniHTML(){
+  return `<div class="miniwrap">` + S.models.map(m => {
+    const {stt, dotc} = stateOf(m);
+    const act = stt==="running" ? `<button class="btn-stop">Detener</button>`
+      : m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>`
+      : `<button class="btn-go" disabled>Sin perfil</button>`;
+    return `<div class="minirow ${stt}"><span class="pv-dot" style="background:${dotc}"></span>` +
+      `<span class="mname">${esc(m.name)}</span><span class="meng">${esc(m.engine||"")} · ${esc(m.quant||"")}</span>` +
+      `<span class="mact">${act}</span></div>`;
+  }).join("") + `</div>`;
+}
+
+function renderModels(){
+  const box = $("grid");
+  const v = S.view || "cards";
+  if (v === "table")       { box.className = ""; box.innerHTML = tableHTML(); }
+  else if (v === "mini")   { box.className = ""; box.innerHTML = miniHTML(); }
+  else if (v === "grouped"){ box.className = ""; box.innerHTML = groupedHTML(); }
+  else                     { box.className = "grid"; box.innerHTML = S.models.map(cardHTML).join(""); }
+}
+
+// Pestaña «Vistas»: galería con una previsualización en vivo de cada vista.
+function pvCard(m){
+  return `<div class="pv-card ${m.running?"running":""}"><div class="name">${esc(m.name)}</div><div class="quant">${esc(m.quant||"")}</div></div>`;
+}
+function renderVistas(){
+  const ms = S.models || [];
+  const byEng = (k) => ms.filter(m=>(m.engine||"")===k);
+  const row = (m, extra) => {
+    const {dotc} = stateOf(m);
+    return `<div class="pv-row"><span class="pv-dot" style="background:${dotc}"></span><b>${esc(m.name)}</b>` +
+      `<span style="color:var(--muted);font-size:11px">${esc(m.engine||"")}</span>` +
+      `<span style="color:var(--muted);font-size:11px">${esc(m.quant||"")}</span>` +
+      (extra ? `<span style="margin-left:auto;font-size:11px;color:var(--accent)">${m.running?"Detener":"Activar"}</span>` : "") + `</div>`;
+  };
+  const prev = {
+    cards: `<div class="pv-grid2">${ms.slice(0,4).map(pvCard).join("")}</div>`,
+    grouped: `<div class="pv-gh">${esc(ENGINE_LABELS.strata)} (${byEng("strata").length})</div>` +
+      `<div class="pv-grid2">${byEng("strata").slice(0,2).map(pvCard).join("")}</div>` +
+      `<div class="pv-gh">${esc(ENGINE_LABELS.ink2)} (${byEng("ink2").length})</div>` +
+      (byEng("ink2")[0] ? pvCard(byEng("ink2")[0]) : ""),
+    table: ms.slice(0,5).map(m=>row(m,true)).join(""),
+    mini: ms.slice(0,5).map(m=>row(m,false)).join(""),
+  };
+  const cur = S.view || "cards";
+  $("vgallery").innerHTML = VIEWS.map(v => `<div class="vpanel ${v.id===cur?"cur":""}">` +
+    `<div class="vhead"><b>${v.name}</b>${v.id===cur?'<span class="pill p-on">en uso</span>':""}` +
+    `<button class="btn-go vuse" data-useview="${v.id}">Usar esta vista</button></div>` +
+    `<div class="vdesc">${v.desc}</div><div class="vprev">${prev[v.id]||""}</div></div>`).join("");
+}
+
+async function setView(v){
+  S.view = v;
+  renderModels();
+  if (curTab === "vistas") renderVistas();
+  try { await fetch("/action", {method:"POST",
+    body:new URLSearchParams({cmd:"set_view", view:v})}); } catch(e){}
+}
+function showTab(t){
+  curTab = t;
+  $("tab-modelos").style.display = t==="modelos" ? "" : "none";
+  $("tab-vistas").style.display = t==="vistas" ? "" : "none";
+  for (const b of document.querySelectorAll("#tabs .tab"))
+    b.classList.toggle("on", b.dataset.tab === t);
+  if (t === "vistas") renderVistas();
+}
+
 function render(){
   $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
 
@@ -789,36 +1038,11 @@ function render(){
   const apit = e.ok ? (e.loaded ? 'cargado' : 'cargando') : 'sin motor';
   top += `<div class="stat"><span class="k">API :${8080}</span> ${pill({t:apit, c:apic})}</div>`;
   top += `<div class="stat"><span class="k">arranque</span> ${esc(S.boot_model||"\u2014")}</div>`;
+  top += `<div class="stat"><span class="k">Vista</span><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.name}</option>`).join("")}</select></div>`;
   $("topbar").innerHTML = top;
 
-  $("grid").innerHTML = S.models.map(m => {
-    let badge, stt = "";
-    if (!m.ready)      { badge = pill({t:"falta setup", c:"p-warn"}); }
-    else if (m.running && e.ok && e.loaded) { badge = pill({t:"cargado", c:"p-on"}); stt="running"; }
-    else if (m.running)                    { badge = pill({t:"cargando", c:"p-load"}); stt="running"; }
-    else                                 { badge = pill({t:"inactivo", c:"p-off"}); }
-    const chips = [...m.chips];
-    if (m.model_name) chips.unshift(m.model_name);
-    const dl = (!m.ready && m.progress_gb > 0 && m.size_gb) ?
-      `<div class="dl">descargando ${m.progress_gb} / ${m.size_gb} GB<div class="dlbar"><i style="width:${(m.progress_gb/m.size_gb*100).toFixed(1)}%"></i></div></div>` : "";
-    const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
-      `<button class="btn-go" disabled>Sin perfil</button>`;
-    const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
-    // "arranque": marca este modelo como el que se carga al reiniciar el servicio.
-    const bootbtn = m.ready ? `<button class="btn-boot ${m.is_boot?"on":""}" data-boot="${esc(m.id)}">${m.is_boot?"\u2605 arranque":"arranque"}</button>` : "";
-    // Tiempos de carga: en curso (con ETA si hay histórico) o última medida.
-    let loadinfo = "";
-    if (m.running && m.load_elapsed != null) {
-      loadinfo = `<div class="loadinfo now">cargando hace ${fmtDur(m.load_elapsed)}` +
-        (m.load_eta != null ? ` · quedan ~${fmtDur(m.load_eta)}` : "") + `</div>`;
-    } else if (m.ready && m.last_load_dur != null) {
-      loadinfo = `<div class="loadinfo">última carga: ${fmtDur(m.last_load_dur)} · hace ${fmtAgo((S.ts || Date.now()/1000) - m.last_load_ts)}</div>`;
-    }
-    return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
-      <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
-      <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
-      ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
-  }).join("");
+  renderModels();
+  if (curTab === "vistas") renderVistas();
 
   renderBackups();
   $("logname").textContent = S.active || "—";
@@ -910,11 +1134,30 @@ async function refresh(){
 // Delegación de eventos: los botones llevan el id del modelo en data-model
 // (nunca dentro de un string de JS inline), así no hay inyección por nombre.
 $("grid").addEventListener("click", (ev) => {
+  const g = ev.target.closest("[data-gsec]");
+  if (g) {
+    const k = g.dataset.gsec;
+    if (collapsedEngines.has(k)) collapsedEngines.delete(k); else collapsedEngines.add(k);
+    renderModels();
+    return;
+  }
   const b = ev.target.closest("button");
   if (!b || b.disabled) return;
   if (b.dataset.model) askStart(b.dataset.model);
   else if (b.dataset.boot) doAction({cmd:"set_boot", model:b.dataset.boot});
   else if (b.classList.contains("btn-stop")) askStop();
+});
+
+// Pestañas Modelos/Vistas, galería de vistas y selector de vista.
+$("tabs").addEventListener("click", (ev) => {
+  const b = ev.target.closest(".tab"); if (b) showTab(b.dataset.tab);
+});
+$("vgallery").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-useview]");
+  if (b) { setView(b.dataset.useview); showTab("modelos"); }
+});
+$("topbar").addEventListener("change", (ev) => {
+  if (ev.target.id === "viewsel") setView(ev.target.value);
 });
 
 // Panel de backups: crear + restaurar/borrar por backup (con modal).
@@ -1032,6 +1275,12 @@ class Handler(BaseHTTPRequestHandler):
                 set_message(f"modelo de arranque: {model}")
             else:
                 set_message("no se pudo guardar el modelo de arranque")
+        elif cmd == "set_view":
+            v = data.get("view", [""])[0]
+            if write_ui_view(v):
+                set_message(f"vista: {v}")
+            else:
+                set_message("vista no válida")
         elif cmd == "backup":
             if start_backup_job():
                 set_message("backup iniciado — tarda ~1 min")

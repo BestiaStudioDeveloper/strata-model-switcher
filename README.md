@@ -1,6 +1,6 @@
 # Strata Model Switcher
 
-Web UI ligera para cambiar de motor LLM local (strata / ink2) con un clic:
+Web UI ligera para cambiar de motor LLM local (strata / ink2 / m5n / mg) con un clic:
 activar y detener modelos, con estado en vivo de RAM, GPUs y API del motor.
 
 **Sin dependencias.** La UI es un único archivo Python con la librería estándar
@@ -14,6 +14,10 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
 ## Qué hace
 
 - Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado).
+- **Múltiples vistas de los modelos** (menú «Vista» en la barra superior y
+  pestaña «Vistas» con galería de previsualizaciones): tarjetas, agrupada por
+  motor, tabla compacta o mini — la preferencia se guarda en el servidor
+  (ver [Vistas](#vistas-elige-cómo-mostrar-los-modelos)).
 - **Descubrimiento automático de modelos**: cualquier carpeta en `~/ai/models/` con
   `model.json` (o `profile.json`) aparece en la UI sin tocar código ni reiniciar.
 - Botones *Activar* / *Detener* con modal de confirmación; carga y descarga en vivo.
@@ -110,6 +114,8 @@ systemctl --user enable --now strata-switcher
 | `MODELCTL_STATE_DIR` | `$ENGINE_DIR/.modelctl` | Carpeta de estado/logs |
 | `MODELS_ROOT` | `~/ai/models` | Carpeta donde se descubren modelos |
 | `CTX` | `256k` | (solo ink2) contexto al arrancar |
+| `M5N_CTX` | `131072` | (solo m5n) contexto del servidor m5n al arrancar |
+| `MG_CTX` | `262144` | (solo mg) contexto del servidor mg al arrancar (hasta 1048576) |
 | `BOOT_MODEL` | `edge0` | Modelo de arranque si no hay fichero `boot_model` ni se elige en la web |
 | `BACKUP_DIR` | `~/ops/backups/switcher-web` | Carpeta donde el panel «Backups» guarda los backups |
 | `BACKUP_KEEP` | `5` | Cuántos backups conservar (el más nuevo primero; `0` = todos) |
@@ -145,7 +151,7 @@ Reglas de detección:
 |---|---|---|
 | `id` | no | Identificador para `modelctl.sh` (por defecto, nombre de carpeta) |
 | `name` | no | Nombre que se muestra en la tarjeta |
-| `engine` | no | `strata` (por defecto) o `ink2`. Controla **cómo** lo arranca `modelctl.sh` |
+| `engine` | no | `strata` (por defecto), `ink2`, `m5n` o `mg`. Controla **cómo** lo arranca `modelctl.sh` |
 | `quant` | no | Cuantización mostrada bajo el nombre |
 | `desc` | no | Descripción corta de la tarjeta |
 | `chips` | no | Lista de etiquetas (ctx, RAM, tok/s, motor…) |
@@ -157,6 +163,33 @@ Ejemplos en `templates/`: `model.strata.json` y `model.ink2.json`.
 > **Nota strata:** si el `profile.json` del motor define `model_name` y
 > `--max-context`, la tarjeta los usa como datos reales (el nombre real del
 > modelo sale como primer chip).
+
+## Vistas (elige cómo mostrar los modelos)
+
+Con nueve o más modelos las tarjetas se acumulan en la pantalla. La UI trae
+**cuatro presentaciones** de los mismos datos y se elige desde el **menú
+«Vista»** de la barra superior o desde la pestaña **«Vistas»**: una galería con
+una previsualización en vivo de cada una y su botón *Usar esta vista*.
+
+![Pestaña Vistas](screenshots/vistas.png)
+
+*La pestaña «Vistas»: galería con la previsualización en vivo de cada presentación.*
+
+| Vista | `id` | Para qué sirve |
+|---|---|---|
+| **Tarjetas** (por defecto) | `cards` | La vista clásica: descripción, chips y tiempos de carga por modelo. |
+| **Agrupada por motor** | `grouped` | Las tarjetas partidas en secciones **plegables** por motor (strata, ink2, m5n, mg); clic en la cabecera para plegar/desplegar. |
+| **Tabla compacta** | `table` | Una fila por modelo (nombre, motor, estado, chips, tamaño y acciones): muchísimos modelos sin apenas scroll. |
+| **Mini** | `mini` | Nombre, estado y botón por línea: lo mínimo para cambiar de modelo en segundos. |
+
+La vista elegida se **guarda en el servidor** — `$MODELCTL_STATE_DIR/ui_view`
+(una sola línea con el `id`) —, así que es la misma en todos los navegadores y
+equipos, y llega en el campo `view` de `/api/state`. Un valor desconocido en el
+fichero vuelve a `cards`. También se puede fijar a mano, sin web:
+
+```bash
+echo table > ~/ai/engine/Scream-P100/.modelctl/ui_view
+```
 
 ## Tiempos de carga
 
@@ -325,14 +358,20 @@ Lanzamiento por tipo de `engine`:
 - `strata` (o sin `engine`): `cd $ENGINE_DIR && bash run.sh <dir-modelo> --host $HOST --port $PORT`
 - `ink2`: `cd $ENGINE_DIR && bash engine-inkling2/run.sh <dir-modelo> ${CTX:-256k} $PORT`
   (su launcher toma argumentos posicionales y ya binda `0.0.0.0`)
+- `m5n`: servidor propio OpenAI-compatible: `engine-m5n/serve/run_server.sh`
+  con el GGUF MXFP4 + mmproj del modelo, alias `mistral5-nano` y
+  contexto `${M5N_CTX:-131072}` (los expertos se anclan en RAM, ~52 GB)
+- `mg`: servidor propio OpenAI-compatible: `engine-mg/serve/run_server.sh`
+  con el GGUF Q4_K del modelo, alias `muse-glimmer-1.5` y contexto
+  `${MG_CTX:-262144}` (el modelo entero vive en VRAM; hasta 1M de ctx cabe en las tarjetas)
 
 ## API HTTP del switcher
 
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log y `backups` (job en curso + lista) |
-| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes` o `cmd=delete_backup&backup=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `restore` exige `confirm=yes` |
+| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa) y `backups` (job en curso + lista) |
+| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes` o `cmd=delete_backup&backup=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
 
 Ejemplo:
 
@@ -340,6 +379,7 @@ Ejemplo:
 curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running, is_boot, boot_model}'
 curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 curl -d 'cmd=set_boot&model=qwen4' http://localhost:8090/action   # carga qwen4 al reiniciar
+curl -d 'cmd=set_view&view=table' http://localhost:8090/action    # cambia la vista de la UI (se persiste en el servidor)
 curl -d 'cmd=backup' http://localhost:8090/action                  # crea un backup (job ~1 min)
 curl -d 'cmd=restore&backup=backup_20261217_090000&confirm=yes' http://localhost:8090/action
 ```
