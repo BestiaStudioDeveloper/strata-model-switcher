@@ -172,6 +172,8 @@ Con nueve o más modelos las tarjetas se acumulan en la pantalla. La UI trae
 una previsualización en vivo de cada una y su botón *Usar esta vista*.
 
 ![Pestaña Vistas](screenshots/vistas.png)
+<img width="2112" height="1926" alt="image" src="https://github.com/user-attachments/assets/702954dd-a82e-46db-b108-5ebe88752b8f" />
+
 
 *La pestaña «Vistas»: galería con la previsualización en vivo de cada presentación.*
 
