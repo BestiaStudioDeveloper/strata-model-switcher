@@ -652,11 +652,27 @@ HTML = r"""<!doctype html>
   .logo { font-weight:800; font-size:21px; letter-spacing:.2px; }
   .logo b { color: var(--accent); }
   .host { color: var(--muted); font-size: 13px; }
-  .topbar { display:flex; gap:10px; flex-wrap:wrap; margin:14px 0 22px; }
+  /* Barra superior: UNA sola línea — tarjetas de altura igual (grid stretch).
+     RAM+cache y las GPUs van apiladas dentro de su tarjeta; cada valor
+     cambiable tiene ancho fijo (tabular-nums + min-width) para que temperatura,
+     % de uso o vatios no re-flujen el layout al refrescar. */
+  .topbar { display:grid; grid-auto-flow:column; grid-auto-columns:max-content;
+            gap:6px; align-items:stretch; margin:14px 0 22px; overflow-x:auto; }
   .stat { background:var(--panel); border:1px solid var(--border); border-radius:10px;
-          padding:9px 14px; font-size:13px; display:flex; gap:8px; align-items:center; }
+          padding:9px 10px; font-size:13px; display:flex; gap:8px; align-items:center;
+          font-variant-numeric:tabular-nums; }
+  /* align-items:stretch anula el center heredado de .stat: en columna
+     centraba horizontalmente las filas (la cache salía centrada). */
+  .stat2 { flex-direction:column; gap:5px; justify-content:center; align-items:stretch; }
+  .stat2 .srow { display:flex; gap:8px; align-items:center; white-space:nowrap; }
+  .vram   { min-width:9.5ch; }
+  .vutil  { min-width:4.5ch; text-align:right; }
+  .vwatt  { min-width:4.5ch; text-align:right; }
+  .vtemp  { min-width:5ch; text-align:right; }
+  .vram2  { min-width:9ch; }
+  .vcache { min-width:6ch; }
   .stat .k { color: var(--muted); }
-  .bar { width:110px; height:6px; background:#1c2330; border-radius:3px; overflow:hidden; }
+  .bar { width:70px; height:6px; background:#1c2330; border-radius:3px; overflow:hidden; }
   .bar i { display:block; height:100%; background:var(--accent); border-radius:3px; transition:width .4s; }
   /* cuatro modelos en una línea; 2 y 1 al achicar */
   .grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
@@ -883,10 +899,10 @@ function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 // superior + pestaña «Vistas» con galería). La preferencia se guarda en el
 // servidor (cmd=set_view → STATE_DIR/ui_view) y llega en S.view.
 const VIEWS = [
-  {id:"cards",   name:"Tarjetas",           desc:"La vista de siempre: tarjetas completas con descripción, chips y tiempos de carga. Cómoda con pocos modelos."},
-  {id:"grouped", name:"Agrupada por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg). Ordena la pantalla cuando se acumulan modelos."},
-  {id:"table",   name:"Tabla compacta",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
-  {id:"mini",    name:"Mini",               desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
+  {id:"cards",   name:"Tarjetas",           short:"Tarjetas",  desc:"La vista de siempre: tarjetas completas con descripción, chips y tiempos de carga. Cómoda con pocos modelos."},
+  {id:"grouped", name:"Agrupada por motor", short:"Por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg). Ordena la pantalla cuando se acumulan modelos."},
+  {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
+  {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
 ];
 const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer"};
 const ENGINE_ORDER = ["strata","ink2","m5n","mg"];
@@ -1024,21 +1040,27 @@ function render(){
   $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
 
   const mem = S.mem || {};
-  let top = `<div class="stat"><span class="k">RAM</span> ${mem.used ?? "?"}/${mem.total ?? "?"} GB
-    <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>`;
-  top += `<div class="stat"><span class="k">cache</span> ${mem.cached ?? "?"} GB</div>`;
-  for (const g of (S.gpus||[])) {
+  // RAM arriba y cache abajo dentro de la misma tarjeta; valores con ancho
+  // fijo para que el refresh no re-fluya la barra.
+  let top = `<div class="stat stat2"><div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span>
+    <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>
+    <div class="srow"><span class="k">cache</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
+  // Las GPUs, una arriba de otra, dentro de una sola tarjeta.
+  const gs = S.gpus || [];
+  top += `<div class="stat stat2">` + (gs.length ? gs.map(g => {
     const hot = g.util > 50 || (g.temp ?? 0) > 75;
     const crit = (g.temp ?? 0) > 85;
-    top += `<div class="stat"><div class="dot ${crit?'crit':hot?'hot':''}"></div> P100 #${g.index}
-      ${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB · ${g.util.toFixed(0)}% · ${g.power.toFixed(0)}W${g.temp!=null?` · <b>${g.temp.toFixed(0)}°C</b>`:""}</div>`;
-  }
-  const e = S.engine || {};
-  const apic = e.ok ? (e.loaded ? 'p-on' : 'p-load') : 'p-off';
-  const apit = e.ok ? (e.loaded ? 'cargado' : 'cargando') : 'sin motor';
-  top += `<div class="stat"><span class="k">API :${8080}</span> ${pill({t:apit, c:apic})}</div>`;
-  top += `<div class="stat"><span class="k">arranque</span> ${esc(S.boot_model||"\u2014")}</div>`;
-  top += `<div class="stat"><span class="k">Vista</span><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.name}</option>`).join("")}</select></div>`;
+    return `<div class="srow"><div class="dot ${crit?'crit':hot?'hot':''}"></div> <span title="Tesla P100 #${g.index}">#${g.index}</span>
+      <span class="vram">${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB</span>
+      <span class="vutil">${g.util.toFixed(0)}%</span>
+      <span class="vwatt">${g.power.toFixed(0)}W</span>
+      <span class="vtemp">${g.temp!=null?`<b>${g.temp.toFixed(0)}°C</b>`:"—"}</span></div>`;
+  }).join("") : `<div class="srow"><span class="k">GPU</span> —</div>`) + `</div>`;
+  // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
+  // el modelo en ejecución —o el de arranque si está parado— y el desplegable.
+  top += `<div class="stat" title="API del motor">:${8080}</div>`;
+  top += `<div class="stat" title="modelo en ejecución (o de arranque)">${esc(S.active || S.boot_model || "\u2014")}</div>`;
+  top += `<div class="stat" title="vista de la UI"><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.short}</option>`).join("")}</select></div>`;
   $("topbar").innerHTML = top;
 
   renderModels();
