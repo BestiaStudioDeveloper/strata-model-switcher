@@ -22,12 +22,13 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   `model.json` (o `profile.json`) aparece en la UI sin tocar código ni reiniciar.
 - Botones *Activar* / *Detener* con modal de confirmación; carga y descarga en vivo.
 - Barra de progreso de descarga por tarjeta (GB de GGUF en disco).
-- Estado global: RAM (usada/cached), load average, uptime, cada GPU (`nvidia-smi`:
+- Estado global: **CPU** (uso % y temperatura del sensor BMC), RAM (usada/cached),
+  load average, uptime, cada GPU (`nvidia-smi`:
   VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C / rojo >85 °C)
   y salud del API del motor (`:8080/health`).
 - **Ventiladores BMC** (Supermicro X9): tarjeta en la barra superior con **una
-  línea por ventilador** — conector de placa, RPM en vivo y objetivo (Auto =
-  curva por temperatura de GPU, o % fijo) — con persistencia entre reinicios
+  línea por ventilador** — conector de placa, RPM en vivo y objetivo (Auto (GPU) =
+  curva por temperatura de GPU, Auto (CPU) = curva por temperatura de CPU, o % fijo) — con persistencia entre reinicios
   (ver [Ventiladores BMC](#ventiladores-bmc)).
 - **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
   la carga en curso y estimación al activar (ver [Tiempos de carga](#tiempos-de-carga)).
@@ -279,14 +280,18 @@ ventilador**, cada una con
   (FAN 1-4 o FAN A); si el conector elegido ya lo sigue otra línea, las dos
   filas se **intercambian** (no se duplican),
 - las **RPM en vivo** de ese conector (SDR de la BMC),
-- un **desplegable de objetivo**: `Auto (GPU)` — curva de 3 niveles por la
-  temperatura máxima de las GPUs (`nvidia-smi`, histéresis 3 °C: <55 °C →
-  Optimal, <70 °C → Standard, ≥70 °C → Full; umbrales editables) — o un
-  **% fijo** (30 % → Optimal, 50/75 % → Standard, 100 % → Full).
+- un **desplegable de objetivo**:
+  - `Auto (GPU)` — curva de 3 niveles por la
+    temperatura máxima de las GPUs (`nvidia-smi`, histéresis 3 °C: <55 °C →
+    Optimal, <70 °C → Standard, ≥70 °C → Full; umbrales editables),
+  - `Auto (CPU)` — la misma curva pero con la **temperatura de CPU** del sensor
+    BMC (por defecto <50 °C → Optimal, <65 °C → Standard, ≥65 °C → Full;
+    `cpu_optimal_below` / `cpu_standard_below`),
+  - o un **% fijo** (30 % → Optimal, 50/75 % → Standard, 100 % → Full).
 
-El **modo BMC efectivo satisface al ventilador más exigente**: si hay algún %
-fijo, manda el máximo de todos; si todos van en `Auto`, manda la curva por
-temp de GPU. Un daemon (ciclo 10 s) aplica el modo y, al arrancar el servicio,
+El **modo BMC efectivo satisface al ventilador más exigente**: es el MÁXIMO de
+los modos que pide cada fila (su % fijo mapeado, su curva de GPU o su curva de
+CPU). Un daemon (ciclo 10 s) aplica el modo y, al arrancar el servicio,
 se **re-aplica** el efectivo (el BMC lo pierde si se resetea o corta la
 alimentación). Las líneas se **siembran solas** con los ventiladores conectados
 que detecte el SDR, y los que se conecten después **añaden fila automáticamente**
@@ -430,8 +435,8 @@ Lanzamiento por tipo de `engine`:
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa), `fans` (ventiladores BMC: modo BMC, RPM por conector, `slots` y estado del daemon) y `backups` (job en curso + lista) |
-| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes`, `cmd=delete_backup&backup=<id>` o `cmd=set_fan_slot&index=<n>&connector=<FAN x>` / `cmd=set_fan_slot&index=<n>&target=<auto\|30\|50\|75\|100>`, `cmd=set_fan&fan_enabled=<0\|1>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
+| `/api/state` | GET | JSON con modelos, estado del motor, CPU (`usage` %, `temp` °C del sensor BMC), RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa), `fans` (ventiladores BMC: modo BMC, RPM por conector, `cpu_temp`, `slots` y estado del daemon) y `backups` (job en curso + lista) |
+| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes`, `cmd=delete_backup&backup=<id>` o `cmd=set_fan_slot&index=<n>&connector=<FAN x>` / `cmd=set_fan_slot&index=<n>&target=<auto\|autocpu\|30\|50\|75\|100>`, `cmd=set_fan&fan_enabled=<0\|1>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
 
 Ejemplo:
 

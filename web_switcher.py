@@ -201,6 +201,32 @@ def load_uptime():
         return None, None
 
 
+_CPU_PREV = {"t": None, "idle": None, "total": None}
+_CPULOCK = threading.Lock()
+
+
+def cpu_usage():
+    """% de uso de CPU desde la llamada anterior (dife de /proc/stat).
+    None en la primera lectura (no hay muestra previa)."""
+    try:
+        with open("/proc/stat") as fh:
+            line = next(l for l in fh if l.startswith("cpu "))
+        f = [int(x) for x in line.split()[1:]]
+        idle = f[3] + (f[4] if len(f) > 4 else 0)  # idle + iowait
+        total = sum(f)
+    except Exception:
+        return None
+    with _CPULOCK:
+        pt, pi, ptt = _CPU_PREV["t"], _CPU_PREV["idle"], _CPU_PREV["total"]
+        _CPU_PREV.update(t=time.time(), idle=idle, total=total)
+        if pt is None or ptt is None or total <= ptt:
+            return None
+        dt, di = total - ptt, idle - pi
+        if dt <= 0:
+            return None
+        return round(max(0.0, min(100.0, (1 - di / dt) * 100)), 1)
+
+
 def read_tail(model_id, lines=10):
     log_path = STATE_DIR / f"{model_id}.log"
     if not log_path.exists():
@@ -366,11 +392,14 @@ def write_ui_view(view):
 FAN_FILE = STATE_DIR / "fan_config.json"
 FAN_MODES = {"standard": 0x00, "full": 0x01, "optimal": 0x02}
 FAN_BYTE2NAME = {f"{v:02x}": k for k, v in FAN_MODES.items()}
-FAN_TARGETS = ("auto", "30", "50", "75", "100")
+FAN_TARGETS = ("auto", "autocpu", "30", "50", "75", "100")
+FAN_RANK = {"optimal": 0, "standard": 1, "full": 2}
 FAN_DEFAULTS = {"enabled": True, "slots": None,
-                "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0}
+                "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0,
+                "cpu_optimal_below": 50.0, "cpu_standard_below": 65.0}
 _FAN_CACHE = {"ts": 0.0, "data": None}
-_FAN_STATE = {"daemon": False, "target": None, "last_change": None, "temps": []}
+_FAN_STATE = {"daemon": False, "target": None, "last_change": None,
+              "temps": [], "cpu": None}
 _FANLOCK = threading.Lock()
 _IPMITOOL = shutil.which("ipmitool") or "/usr/bin/ipmitool"
 
@@ -408,7 +437,7 @@ def _ipmi(args, timeout=8):
 
 
 def fan_snapshot():
-    """{zones: [{name, rpm, status}], mode: byte, mode_name} — cache ~8 s."""
+    """{zones: [{name, rpm, status}], mode: byte, mode_name, cpu_temp} — cache ~8 s."""
     now = time.time()
     with _FANLOCK:
         if _FAN_CACHE["data"] is not None and now - _FAN_CACHE["ts"] < 8:
@@ -430,8 +459,19 @@ def fan_snapshot():
                 if m:
                     rpm = int(float(m.group(1)))
                 zones.append({"name": f[0], "rpm": rpm, "status": f[2]})
+    cpu_temp = None
+    out = _ipmi(["sdr", "type", "Temperature"])
+    if out:
+        for line in out.splitlines():
+            f = [x.strip() for x in line.split("|")]
+            if len(f) >= 5 and f[0].upper().startswith("CPU"):
+                m = re.match(r"([\d.]+)", f[4])
+                if m:
+                    cpu_temp = float(m.group(1))
+                break
     snap = {"zones": zones, "mode": mode,
-            "mode_name": FAN_BYTE2NAME.get(mode) if mode else None}
+            "mode_name": FAN_BYTE2NAME.get(mode) if mode else None,
+            "cpu_temp": cpu_temp}
     with _FANLOCK:
         _FAN_CACHE["ts"], _FAN_CACHE["data"] = now, snap
     return snap
@@ -457,11 +497,8 @@ def _fan_mode_for_pct(pct):
     return "full"
 
 
-def _fan_target(tmax, cur, cfg):
-    """Curva de 3 niveles desde la temp de GPU, con histeresis."""
-    lo = float(cfg.get("optimal_below", 55))
-    hi = float(cfg.get("standard_below", 70))
-    h = float(cfg.get("hysteresis", 3))
+def _fan_curve(tmax, cur, lo, hi, h):
+    """Curva de 3 niveles con histéresis (misma forma para temp de GPU o CPU)."""
     if cur == "optimal":
         if tmax >= lo + h:
             return "standard" if tmax < hi + h else "full"
@@ -477,12 +514,38 @@ def _fan_target(tmax, cur, cfg):
     return "full"
 
 
-def _fan_effective_mode(cfg, curve):
-    """Modo que satisface a todos los ventiladores: manda el % fijo MAXIMO;
-    si nadie fijó %, manda la curva de temp de GPU."""
-    fixed = [float(str(s.get("target", "auto")))
-             for s in (cfg.get("slots") or []) if str(s.get("target", "auto")) != "auto"]
-    return _fan_mode_for_pct(max(fixed)) if fixed else curve
+def _fan_target(tmax, cur, cfg):
+    """Curva de 3 niveles desde la temp de GPU (objetivo auto), con histeresis."""
+    return _fan_curve(tmax, cur, float(cfg.get("optimal_below", 55)),
+                      float(cfg.get("standard_below", 70)), float(cfg.get("hysteresis", 3)))
+
+
+def _fan_target_cpu(cpu, cur, cfg):
+    """Curva desde la temp de CPU (objetivo autocpu); None si el sensor no reporta."""
+    if cpu is None:
+        return None
+    return _fan_curve(cpu, cur, float(cfg.get("cpu_optimal_below", 50)),
+                      float(cfg.get("cpu_standard_below", 65)), float(cfg.get("hysteresis", 3)))
+
+
+def _fan_effective_mode(cfg, curve_gpu, curve_cpu):
+    """Modo que satisface a todos los ventiladores: MAXIMO de los modos de cada
+    fila (objetivo % fijo -> modo mas proximo; auto -> curva de temp de GPU;
+    autocpu -> curva de temp de CPU). Sin filas: la curva de GPU."""
+    modes = []
+    for s in (cfg.get("slots") or []):
+        t = str(s.get("target", "auto"))
+        if t == "autocpu":
+            m = curve_cpu
+        elif t != "auto":
+            m = _fan_mode_for_pct(t)
+        else:
+            m = curve_gpu
+        if m:
+            modes.append(m)
+    if not modes:
+        return curve_gpu
+    return max(modes, key=lambda m: FAN_RANK.get(m, -1))
 
 
 def _fan_ensure_slots(cfg, snap):
@@ -525,9 +588,12 @@ def fan_ui_state():
     with _FANLOCK:
         st = dict(_FAN_STATE)
     return {"zones": snap["zones"], "mode": snap["mode"],
-            "mode_name": snap["mode_name"], "daemon": st,
+            "mode_name": snap["mode_name"], "cpu_temp": snap.get("cpu_temp"),
+            "daemon": st,
             "slots": cfg.get("slots") or [],
-            "cfg": {k: cfg.get(k) for k in ("enabled", "optimal_below", "standard_below")}}
+            "cfg": {k: cfg.get(k) for k in ("enabled", "optimal_below",
+                                            "standard_below", "cpu_optimal_below",
+                                            "cpu_standard_below")}}
 
 
 def _fan_apply_now(cfg):
@@ -536,9 +602,12 @@ def _fan_apply_now(cfg):
         snap = fan_snapshot()
         temps = [g["temp"] for g in gpu_info() if g.get("temp") is not None]
         cur = snap.get("mode_name")
-        curve = _fan_target(max(temps), cur, cfg) if (temps and cur) else None
-        eff = _fan_effective_mode(cfg, curve)
-        if eff and cur and eff != cur:
+        if not cur:
+            return
+        cg = _fan_target(max(temps), cur, cfg) if temps else None
+        cc = _fan_target_cpu(snap.get("cpu_temp"), cur, cfg)
+        eff = _fan_effective_mode(cfg, cg, cc)
+        if eff and eff != cur:
             fan_apply(eff)
     except Exception:
         pass
@@ -608,7 +677,9 @@ def fan_set_slot(data):
     _fan_apply_now(cfg)
     detalle = (f"conector {c}" if c else "") + \
               (" · " if c and t else "") + \
-              (f"objetivo {t}%" if t and t != "auto" else ("objetivo auto" if t else ""))
+              ("objetivo auto (CPU)" if t == "autocpu" else
+               f"objetivo {t}%" if t and t not in ("auto", "autocpu") else
+               ("objetivo auto" if t else ""))
     return True, f"ventilador {i + 1}: {detalle}".strip(": ").rstrip()
 
 
@@ -630,9 +701,11 @@ def fan_daemon():
             cur = snap.get("mode_name")
             with _FANLOCK:
                 _FAN_STATE["temps"] = temps
+                _FAN_STATE["cpu"] = snap.get("cpu_temp")
                 _FAN_STATE["daemon"] = True
-            curve = _fan_target(max(temps), cur, cfg) if (temps and cur) else None
-            eff = _fan_effective_mode(cfg, curve)
+            cg = _fan_target(max(temps), cur, cfg) if (temps and cur) else None
+            cc = _fan_target_cpu(snap.get("cpu_temp"), cur, cfg) if cur else None
+            eff = _fan_effective_mode(cfg, cg, cc)
             with _FANLOCK:
                 _FAN_STATE["target"] = eff
             if eff and cur and eff != cur:
@@ -899,6 +972,7 @@ def build_state():
         "engine": health,
         "mem": mem_info(),
         "gpus": gpu_info(),
+        "cpu": {"usage": cpu_usage(), "temp": fan_snapshot().get("cpu_temp")},
         "fans": fan_ui_state(),
         "load": load,
         "uptime_h": up,
@@ -1338,9 +1412,12 @@ function render(){
   $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
 
   const mem = S.mem || {};
-  // RAM arriba y cache abajo dentro de la misma tarjeta; valores con ancho
+  // CPU arriba y RAM+cache abajo dentro de la misma tarjeta; valores con ancho
   // fijo para que el refresh no re-fluya la barra.
-  let top = `<div class="stat stat2"><div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span>
+  const cpu = S.cpu || {};
+  let top = `<div class="stat stat2"><div class="srow"><span class="k">CPU</span> <span class="vram2">${cpu.usage != null ? cpu.usage.toFixed(0) + "%" : "—"}${cpu.temp != null ? ` · <b>${cpu.temp.toFixed(0)}°C</b>` : ""}</span>
+    <div class="bar"><i style="width:${cpu.usage ?? 0}%"></i></div></div>
+    <div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span>
     <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>
     <div class="srow"><span class="k">CACHE</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
   // Las GPUs, una arriba de otra, dentro de una sola tarjeta.
@@ -1360,16 +1437,16 @@ function render(){
   const F = S.fans || {};
   const conns = (F.zones || []).map(z => z.name);
   const rpmOf = c => { const z = (F.zones || []).find(x => x.name === c); return z && z.rpm != null ? z.rpm + " RPM" : "—"; };
-  const TGT = [["auto", "Auto (GPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
+  const TGT = [["auto", "Auto (GPU)"], ["autocpu", "Auto (CPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
   const srows = (F.slots || []).map((s, i) => {
     const tg = String(s.target ?? "auto");
     return `<div class="srow">
       <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
       <span class="vtemp" title="RPM de ${s.connector}">${rpmOf(s.connector)}</span>
-      <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
+      <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     </div>`;
   }).join("");
-  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente; con todos en Auto manda la curva por temp de GPU.">
+  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo).">
     <div class="srow"><span class="k">fans</span> <span class="vtemp" title="modo BMC actual${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
     ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
   </div>`;
