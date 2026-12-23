@@ -152,7 +152,7 @@ def _smi_num(s):
 def gpu_info():
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu",
+            ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu",
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=3,
         ).stdout.strip()
@@ -161,15 +161,20 @@ def gpu_info():
     gpus = []
     for line in out.splitlines():
         f = [x.strip() for x in line.split(",")]
-        if len(f) >= 5:
+        if len(f) >= 7:
             try:
+                raw = f[1]
+                # «Tesla P100-PCIE-16GB» -> «P100» (nombre corto para la UI)
+                short = re.sub(r"^Tesla\s+", "", raw).split("-")[0].strip() or raw
                 gpus.append({
                     "index": int(f[0]),
-                    "used": _smi_num(f[1]),
-                    "total": _smi_num(f[2]),
-                    "util": _smi_num(f[3]),
-                    "power": _smi_num(f[4]),
-                    "temp": _smi_num(f[5]) if len(f) >= 6 else None,
+                    "name": raw,
+                    "short": short,
+                    "used": _smi_num(f[2]),
+                    "total": _smi_num(f[3]),
+                    "util": _smi_num(f[4]),
+                    "power": _smi_num(f[5]),
+                    "temp": _smi_num(f[6]),
                 })
             except (TypeError, ValueError):
                 pass
@@ -1432,7 +1437,8 @@ function render(){
   top += `<div class="stat stat2">` + (gs.length ? gs.map(g => {
     const hot = g.util > 50 || (g.temp ?? 0) > 75;
     const crit = (g.temp ?? 0) > 85;
-    return `<div class="srow"><div class="dot ${crit?'crit':hot?'hot':''}"></div> <span title="Tesla P100 #${g.index}">#${g.index}</span>
+    const nm = g.short || "GPU";
+    return `<div class="srow"><div class="dot ${crit?'crit':hot?'hot':''}"></div> <span title="${g.name ?? nm} #${g.index}">${nm} #${g.index}</span>
       <span class="vram">${(g.used/1024).toFixed(1)}/${(g.total/1024).toFixed(0)} GB</span>
       <span class="vutil">${g.util.toFixed(0)}%</span>
       <span class="vwatt">${g.power.toFixed(0)}W</span>
