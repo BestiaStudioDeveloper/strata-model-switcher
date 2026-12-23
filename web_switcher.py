@@ -348,21 +348,26 @@ def write_ui_view(view):
 
 
 # --- Control de ventiladores por BMC (Supermicro X9SRE, IPMI OEM) -----------
-# La BMC solo admite 3 modos de ventilador — NO hay duty PWM por ventilador ni
-# por zona (verificado en banco 2026-12-22 con fw 3.50: 0x70 0x66 rechazado con
-# 0xcc en todos los formatos; 0x91 0x5A aceptado pero sin efecto; modos 0x03 y
-# 0x04 no soportados):
+# La BMC solo admite 3 modos globales de ventilador — NO hay duty PWM por
+# ventilador ni por zona (verificado en banco 2026-12-22 con fw 3.50: 0x70 0x66
+# rechazado con 0xcc en todos los formatos; 0x91 0x5A aceptado pero sin efecto;
+# modos 0x03/0x04 no soportados):
 #   standard=0x00 (curva termica CPU/PCH), full=0x01 (100%), optimal=0x02 (~30%).
-# El modo "auto" ajusta el modo desde la temperatura maxima de las GPUs
-# (nvidia-smi) con histeresis: silencioso en reposo, sube con carga de IA.
-# Config en STATE_DIR/fan_config.json; el modo se REAPLICA al arrancar el
-# servicio (el BMC lo pierde si se resetea o corta la alimentacion). ipmitool
-# se invoca con sudo -n (el servicio corre como david; /dev/ipmi0 es de root):
-# hace falta /etc/sudoers.d/supermicro-fans con los comandos exactos.
+# Modelo de control: una fila («slot») por ventilador en la topbar — cada una
+# con su conector de placa (qué conector sigue la fila), RPM en vivo y objetivo
+# (Auto = curva por temp de GPU, o % fijo). El modo BMC satisface al ventilador
+# MAS exigente: % fijo maximo -> modo (<40%->optimal, <90%->standard,
+# >=90%->full); si todos van en Auto manda la curva (daemon 10 s, histeresis
+# 3 °C). Config en STATE_DIR/fan_config.json: slots [{connector, target}]; los
+# ventiladores que se conecten se anaden solos. El modo se REAPLICA al arrancar
+# el servicio (el BMC lo pierde si se resetea). ipmitool via sudo -n (el
+# servicio corre como david; /dev/ipmi0 es root): /etc/sudoers.d/supermicro-fans
+# con los comandos exactos. Clases legadas mode/manual: en desuso (se ignoran).
 FAN_FILE = STATE_DIR / "fan_config.json"
 FAN_MODES = {"standard": 0x00, "full": 0x01, "optimal": 0x02}
 FAN_BYTE2NAME = {f"{v:02x}": k for k, v in FAN_MODES.items()}
-FAN_DEFAULTS = {"enabled": True, "mode": "auto", "manual": "full",
+FAN_TARGETS = ("auto", "30", "50", "75", "100")
+FAN_DEFAULTS = {"enabled": True, "slots": None,
                 "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0}
 _FAN_CACHE = {"ts": 0.0, "data": None}
 _FAN_STATE = {"daemon": False, "target": None, "last_change": None, "temps": []}
@@ -376,6 +381,8 @@ def _fan_cfg():
         cfg.update(json.loads(FAN_FILE.read_text(encoding="utf-8")))
     except Exception:
         pass
+    if cfg.get("slots") is None:
+        cfg["slots"] = []
     return cfg
 
 
@@ -440,6 +447,16 @@ def fan_apply(name):
     return _ipmi(["raw", "0x30", "0x45", "0x01", f"0x{code:02x}"]) is not None
 
 
+def _fan_mode_for_pct(pct):
+    """Objetivo % fijo -> modo BMC mas proximo (no hay duty intermedio)."""
+    pct = float(pct)
+    if pct < 40:
+        return "optimal"
+    if pct < 90:
+        return "standard"
+    return "full"
+
+
 def _fan_target(tmax, cur, cfg):
     """Curva de 3 niveles desde la temp de GPU, con histeresis."""
     lo = float(cfg.get("optimal_below", 55))
@@ -460,63 +477,168 @@ def _fan_target(tmax, cur, cfg):
     return "full"
 
 
+def _fan_effective_mode(cfg, curve):
+    """Modo que satisface a todos los ventiladores: manda el % fijo MAXIMO;
+    si nadie fijó %, manda la curva de temp de GPU."""
+    fixed = [float(str(s.get("target", "auto")))
+             for s in (cfg.get("slots") or []) if str(s.get("target", "auto")) != "auto"]
+    return _fan_mode_for_pct(max(fixed)) if fixed else curve
+
+
+def _fan_ensure_slots(cfg, snap):
+    """Siembra los slots la primera vez (un slot por ventilador conectado) y
+    anade automaticamente los que se conecten despues. Mutaa y persiste."""
+    zones = snap.get("zones") or []
+    slots = cfg.get("slots")
+    if not slots:
+        conn = [z["name"] for z in zones if z.get("rpm") is not None]
+        if conn:
+            cfg["slots"] = [{"connector": c, "target": "auto"} for c in conn]
+            _fan_cfg_write(cfg)
+        return cfg
+    # Dedup: ante duplicados (config heredada), conservar la primera fila.
+    seen = set()
+    ded = []
+    for s in slots:
+        c = s.get("connector")
+        if c not in seen:
+            seen.add(c)
+            ded.append(s)
+    changed = len(ded) != len(slots)
+    slots = ded
+    added = False
+    for z in zones:
+        if z.get("rpm") is not None and z["name"] not in seen:
+            slots.append({"connector": z["name"], "target": "auto"})
+            added = True
+            seen.add(z["name"])
+    if added or changed:
+        cfg["slots"] = slots
+        _fan_cfg_write(cfg)
+    return cfg
+
+
 def fan_ui_state():
     cfg = _fan_cfg()
+    snap = fan_snapshot()
+    cfg = _fan_ensure_slots(cfg, snap)
     with _FANLOCK:
         st = dict(_FAN_STATE)
-    snap = fan_snapshot()
     return {"zones": snap["zones"], "mode": snap["mode"],
             "mode_name": snap["mode_name"], "daemon": st,
-            "cfg": {k: cfg.get(k) for k in
-                    ("enabled", "mode", "manual", "optimal_below", "standard_below")}}
+            "slots": cfg.get("slots") or [],
+            "cfg": {k: cfg.get(k) for k in ("enabled", "optimal_below", "standard_below")}}
+
+
+def _fan_apply_now(cfg):
+    """Aplica ya el modo efectivo (sin esperar al proximo ciclo del daemon)."""
+    try:
+        snap = fan_snapshot()
+        temps = [g["temp"] for g in gpu_info() if g.get("temp") is not None]
+        cur = snap.get("mode_name")
+        curve = _fan_target(max(temps), cur, cfg) if (temps and cur) else None
+        eff = _fan_effective_mode(cfg, curve)
+        if eff and cur and eff != cur:
+            fan_apply(eff)
+    except Exception:
+        pass
 
 
 def fan_set_action(data):
-    """cmd=set_fan: fan_mode=auto|standard|full|optimal y/o fan_enabled=0|1."""
+    """cmd=set_fan: fan_enabled=0|1 (maestro) o fan_mode legado
+    auto|standard|full|optimal (fija el MISMO objetivo en todos los slots:
+    auto / 30 / 50 / 75 / 100)."""
     cfg = _fan_cfg()
-    m = (data.get("fan_mode") or [""])[0]
+    snap = fan_snapshot()
+    cfg = _fan_ensure_slots(cfg, snap)
     en = (data.get("fan_enabled") or [""])[0]
-    if m:
-        if m == "auto":
-            cfg["mode"] = "auto"
-        elif m in FAN_MODES:
-            cfg["mode"] = "manual"
-            cfg["manual"] = m
-            if not fan_apply(m):
-                return False, "IPMI no accesible (sudoers/ipmitool?)"
-        else:
-            return False, "modo de ventilador no valido"
+    m = (data.get("fan_mode") or [""])[0]
+    legacy = {"auto": "auto", "standard": "50", "optimal": "30", "full": "100"}
+    if m and m in legacy:
+        for s in cfg["slots"]:
+            s["target"] = legacy[m]
     if en in ("0", "1"):
         cfg["enabled"] = (en == "1")
     if not _fan_cfg_write(cfg):
         return False, "no se pudo guardar la config de ventiladores"
     with _FANLOCK:
         _FAN_CACHE["ts"] = 0.0
-    return True, ("fans: auto" if cfg["mode"] == "auto"
-                  else f"fans: manual {cfg['manual']}") + ("" if cfg["enabled"] else " (desactivado)")
+    _fan_apply_now(cfg)
+    return True, ("fans: auto" if m == "auto" else
+                  f"fans: {m}" if m else
+                  ("fans activados" if en == "1" else "fans desactivados"))
+
+
+def fan_set_slot(data):
+    """cmd=set_fan_slot&index=N&connector=X|target=Y: reasigna el conector que
+    sigue la fila N o le fija el objetivo (auto|30|50|75|100)."""
+    cfg = _fan_cfg()
+    snap = fan_snapshot()
+    cfg = _fan_ensure_slots(cfg, snap)
+    try:
+        i = int((data.get("index") or [""])[0])
+    except ValueError:
+        return False, "indice de ventilador invalido"
+    slots = cfg["slots"]
+    if not (0 <= i < len(slots)):
+        return False, "linea de ventilador inexistente"
+    conns = [z["name"] for z in snap["zones"]] or \
+            ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]
+    c = (data.get("connector") or [""])[0]
+    t = (data.get("target") or [""])[0]
+    if c:
+        if c not in conns:
+            return False, f"conector {c} desconocido"
+        if c != slots[i]["connector"]:
+            # Si otra fila ya sigue ese conector, INTERCAMBIAR las dos filas
+            # (evita duplicados y huerfanos al reasignar).
+            for j, s in enumerate(slots):
+                if j != i and s.get("connector") == c:
+                    s["connector"] = slots[i]["connector"]
+                    break
+            slots[i]["connector"] = c
+    if t:
+        if t not in FAN_TARGETS:
+            return False, "objetivo invalido"
+        slots[i]["target"] = t
+    if not _fan_cfg_write(cfg):
+        return False, "no se pudo guardar"
+    with _FANLOCK:
+        _FAN_CACHE["ts"] = 0.0
+    _fan_apply_now(cfg)
+    detalle = (f"conector {c}" if c else "") + \
+              (" · " if c and t else "") + \
+              (f"objetivo {t}%" if t and t != "auto" else ("objetivo auto" if t else ""))
+    return True, f"ventilador {i + 1}: {detalle}".strip(": ").rstrip()
 
 
 def fan_daemon():
-    """Hilo: ajusta el modo de la BMC a la temp de las GPUs si auto esta activo."""
+    """Hilo: fija el modo BMC para satisfacer a todos los ventiladores
+    (% fijo maximo, o curva por temp de GPUs si todos van en Auto)."""
     while True:
         try:
             cfg = _fan_cfg()
+            if not cfg.get("enabled"):
+                with _FANLOCK:
+                    _FAN_STATE["daemon"] = False
+                    _FAN_STATE["target"] = None
+                time.sleep(10)
+                continue
             temps = [g["temp"] for g in gpu_info() if g.get("temp") is not None]
-            on = bool(cfg.get("enabled")) and cfg.get("mode") == "auto" and bool(temps)
+            snap = fan_snapshot()
+            cfg = _fan_ensure_slots(cfg, snap)
+            cur = snap.get("mode_name")
             with _FANLOCK:
                 _FAN_STATE["temps"] = temps
-                _FAN_STATE["daemon"] = on
-                if not on:
-                    _FAN_STATE["target"] = None
-            if on:
-                cur = fan_snapshot().get("mode_name")
-                if cur:
-                    target = _fan_target(max(temps), cur, cfg)
+                _FAN_STATE["daemon"] = True
+            curve = _fan_target(max(temps), cur, cfg) if (temps and cur) else None
+            eff = _fan_effective_mode(cfg, curve)
+            with _FANLOCK:
+                _FAN_STATE["target"] = eff
+            if eff and cur and eff != cur:
+                if fan_apply(eff):
                     with _FANLOCK:
-                        _FAN_STATE["target"] = target
-                    if target != cur and fan_apply(target):
-                        with _FANLOCK:
-                            _FAN_STATE["last_change"] = time.time()
+                        _FAN_STATE["last_change"] = time.time()
         except Exception:
             pass
         time.sleep(10)
@@ -1220,7 +1342,7 @@ function render(){
   // fijo para que el refresh no re-fluya la barra.
   let top = `<div class="stat stat2"><div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span>
     <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>
-    <div class="srow"><span class="k">cache</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
+    <div class="srow"><span class="k">CACHE</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
   // Las GPUs, una arriba de otra, dentro de una sola tarjeta.
   const gs = S.gpus || [];
   top += `<div class="stat stat2">` + (gs.length ? gs.map(g => {
@@ -1232,26 +1354,30 @@ function render(){
       <span class="vwatt">${g.power.toFixed(0)}W</span>
       <span class="vtemp">${g.temp!=null?`<b>${g.temp.toFixed(0)}°C</b>`:"—"}</span></div>`;
   }).join("") : `<div class="srow"><span class="k">GPU</span> —</div>`) + `</div>`;
-  // Tarjeta de ventiladores BMC (X9SRE: solo 3 modos, sin duty PWM — ver
-  // README). auto = curva de 3 niveles por temp de GPU; rpm por zona del SDR.
-  const F = S.fans || {}, FC = F.cfg || {};
-  const fz = (F.zones || []).filter(z => z.rpm != null)
-    .map(z => `${z.name.replace("FAN ", "F")}:${z.rpm}`).join(" · ");
-  const fcur = F.mode_name || "?";
-  const ftgt = (F.daemon || {}).target;
-  const fopt = (v, sel) => `<option value="${v}"${sel ? " selected" : ""}>${v === "auto" ? "Auto" : "Manual: " + v[0].toUpperCase() + v.slice(1)}</option>`;
-  top += `<div class="stat stat2" title="Ventiladores BMC: Auto = curva por temp de GPU (Optimal bajo ${FC.optimal_below ?? 55}°C, Standard bajo ${FC.standard_below ?? 70}°C, Full por encima), con histéresis. Esta BMC no tiene duty PWM por ventilador.">
-    <div class="srow"><span class="k">fans</span>
-      <select id="fansel" class="viewsel">${fopt("auto", FC.mode === "auto")}${fopt("full", FC.mode === "manual" && FC.manual === "full")}${fopt("standard", FC.mode === "manual" && FC.manual === "standard")}${fopt("optimal", FC.mode === "manual" && FC.manual === "optimal")}</select>
-      <span class="vtemp" title="modo BMC actual${ftgt && ftgt !== fcur ? " · objetivo auto: " + ftgt : ""}">${fcur}</span>
-    </div>
-    <div class="srow"><span class="k">rpm</span> <span class="vcache">${fz || "—"}</span></div>
+  // Tarjeta de ventiladores BMC (X9SRE): una fila por ventilador (slot) —
+  // desplegable de conector de placa + RPM en vivo + objetivo (Auto = curva
+  // por temp de GPU, o % fijo; el modo BMC satisface al mas exigente).
+  const F = S.fans || {};
+  const conns = (F.zones || []).map(z => z.name);
+  const rpmOf = c => { const z = (F.zones || []).find(x => x.name === c); return z && z.rpm != null ? z.rpm + " RPM" : "—"; };
+  const TGT = [["auto", "Auto (GPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
+  const srows = (F.slots || []).map((s, i) => {
+    const tg = String(s.target ?? "auto");
+    return `<div class="srow">
+      <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
+      <span class="vtemp" title="RPM de ${s.connector}">${rpmOf(s.connector)}</span>
+      <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
+    </div>`;
+  }).join("");
+  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente; con todos en Auto manda la curva por temp de GPU.">
+    <div class="srow"><span class="k">fans</span> <span class="vtemp" title="modo BMC actual${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
+    ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
   </div>`;
   // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
   // el modelo en ejecución —o el de arranque si está parado— y el desplegable.
-  top += `<div class="stat" title="API del motor">:${8080}</div>`;
-  top += `<div class="stat" title="modelo en ejecución (o de arranque)">${esc(S.active || S.boot_model || "\u2014")}</div>`;
-  top += `<div class="stat" title="vista de la UI"><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.short}</option>`).join("")}</select></div>`;
+  top += `<div class="stat stat2" title="API del motor"><div class="srow"><span class="k">API</span></div><div class="srow">:8080</div></div>`;
+  top += `<div class="stat stat2" title="modelo en ejecución (o de arranque)"><div class="srow"><span class="k">MODELO</span></div><div class="srow">${esc(S.active || S.boot_model || "\u2014")}</div></div>`;
+  top += `<div class="stat stat2" title="vista de la UI"><div class="srow"><span class="k">VISTA</span></div><div class="srow"><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.short}</option>`).join("")}</select></div></div>`;
   $("topbar").innerHTML = top;
 
   renderModels();
@@ -1371,7 +1497,11 @@ $("vgallery").addEventListener("click", (ev) => {
 });
 $("topbar").addEventListener("change", (ev) => {
   if (ev.target.id === "viewsel") setView(ev.target.value);
-  else if (ev.target.id === "fansel") doAction({cmd: "set_fan", fan_mode: ev.target.value});
+  else if (ev.target.classList.contains("fanslot")) {
+    const i = ev.target.dataset.i, f = ev.target.dataset.f;
+    doAction(f === "connector" ? {cmd: "set_fan_slot", index: i, connector: ev.target.value}
+                               : {cmd: "set_fan_slot", index: i, target: ev.target.value});
+  }
 });
 
 // Panel de backups: crear + restaurar/borrar por backup (con modal).
@@ -1498,6 +1628,9 @@ class Handler(BaseHTTPRequestHandler):
         elif cmd == "set_fan":
             _ok, msg = fan_set_action(data)
             set_message(msg)
+        elif cmd == "set_fan_slot":
+            _ok, msg = fan_set_slot(data)
+            set_message(msg)
         elif cmd == "backup":
             if start_backup_job():
                 set_message("backup iniciado — tarda ~1 min")
@@ -1535,11 +1668,8 @@ if __name__ == "__main__":
             "BIND_HOST no es loopback: define UI_TOKEN (clave larga y aleatoria, "
             "p.ej. `openssl rand -hex 24`) para autenticar la web, o usa "
             "BIND_HOST=127.0.0.1. (Excepción explícita: UI_NO_AUTH=1.)")
-    # Ventiladores BMC: re-aplicar el modo manual persistido (por si el BMC se
-    # reseteo) y arrancar el daemon auto (temp de GPUs -> modo).
-    _fcfg = _fan_cfg()
-    if _fcfg.get("enabled") and _fcfg.get("mode") == "manual":
-        fan_apply(_fcfg.get("manual", "full"))
+    # Ventiladores BMC: el daemon arranca y (primer ciclo inmediato) re-aplica
+    # el modo que toque — % fijo de los slots o curva por temp de GPUs.
     threading.Thread(target=fan_daemon, daemon=True).start()
     server = ThreadingHTTPServer((BIND_HOST, UI_PORT), Handler)
     if UI_TOKEN:
