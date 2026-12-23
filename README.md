@@ -322,7 +322,9 @@ toca nada. La API: `cmd=set_fan_slot&index=<n>&connector=<FAN x>|target=<v>`,
 
 La web corre como `david` y `/dev/ipmi0` es de root, así que `ipmitool` se
 invoca con `sudo -n` mediante **`/etc/sudoers.d/supermicro-fans`**
-(NOPASSWD, solo los comandos exactos: lectura y fijado de modo + SDR Fan).
+(NOPASSWD, solo los comandos exactos: lectura y fijado de modo + SDR Fan +
+SDR Temperature — sin esta última, la temp de CPU salía `null` de forma
+intermitente según pillara un ticket sudo en caché).
 
 > **Trampa**: en `/etc/sudoers` el `@includedir /etc/sudoers.d` debe ser la
 > **última** línea — sudo aplica la **última** regla que coincide, y un
