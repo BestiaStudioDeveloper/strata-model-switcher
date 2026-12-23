@@ -25,6 +25,9 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
 - Estado global: RAM (usada/cached), load average, uptime, cada GPU (`nvidia-smi`:
   VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C / rojo >85 °C)
   y salud del API del motor (`:8080/health`).
+- **Ventiladores BMC** (Supermicro X9): tarjeta en la barra superior con modo
+  **Auto** (curva de 3 niveles por temperatura de GPU) o manual, RPM por zona
+  y persistencia entre reinicios (ver [Ventiladores BMC](#ventiladores-bmc)).
 - **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
   la carga en curso y estimación al activar (ver [Tiempos de carga](#tiempos-de-carga)).
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
@@ -265,6 +268,50 @@ imprime la decisión sin actuar). Reiniciar la web no corta el motor — ver
 [Reiniciar la web sin cortar el motor](#reiniciar-la-web-sin-cortar-el-motor).
 Para forzar una recarga del mismo modelo usa *Activar*.
 
+## Ventiladores BMC
+
+La BMC de Supermicro (X9SRE) expone tres modos de ventilador por IPMI y el
+switcher los controla desde una tarjeta de la barra superior:
+
+- **Auto** (por defecto): un daemon ajusta el modo según la **temperatura
+  máxima de las GPUs** (`nvidia-smi`), con histéresis de 3 °C:
+  por debajo de `optimal_below` (55 °C) → `optimal` (silencioso); por debajo
+  de `standard_below` (70 °C) → `standard`; por encima → `full` (100 %).
+- **Manual**: modo fijo (Standard / Optimal / Full).
+- Las RPM de cada zona se leen del SDR de la BMC (FAN 1-4 = zona 0, FAN A =
+  zona 1).
+
+**Esta BMC no tiene duty PWM por ventilador ni por zona** (verificado en banco
+el 2026-12-22 con fw 3.50: `0x30 0x70 0x66` rechazado con `0xcc` en todos los
+formatos; `0x30 0x91 0x5A` aceptado pero sin efecto; los modos `0x03`/`0x04`
+no existen). Solo hay tres modos globales: `standard=0x00` (curva térmica
+CPU/PCH), `full=0x01` (100 %) y `optimal=0x02` (~30 %). Los ventiladores no
+pueden fijarse uno a uno ni por conector.
+
+La configuración vive en `$MODELCTL_STATE_DIR/fan_config.json`:
+
+```json
+{"enabled": true, "mode": "auto", "manual": "full",
+ "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0}
+```
+
+Al arrancar el servicio el modo se **re-aplica** (el BMC lo pierde si se
+resetea o corta la alimentación). Con `enabled: false` no se toca nada.
+La API: `cmd=set_fan&fan_mode=<auto|standard|full|optimal>[&fan_enabled=<0|1>]`
+y el campo `fans` de `/api/state`.
+
+### Requisito: sudoers
+
+La web corre como `david` y `/dev/ipmi0` es de root, así que `ipmitool` se
+invoca con `sudo -n` mediante **`/etc/sudoers.d/supermicro-fans`**
+(NOPASSWD, solo los comandos exactos: lectura y fijado de modo + SDR Fan).
+
+> **Trampa**: en `/etc/sudoers` el `@includedir /etc/sudoers.d` debe ser la
+> **última** línea — sudo aplica la **última** regla que coincide, y un
+> `david ALL=(ALL) ALL` colocado después del include anula las reglas
+> NOPASSWD con «a password is required» (así fallaba el `sudo -n` desde la
+> web; reordenado el 2026-12-23, backup `/etc/sudoers.bak-fans-*`).
+
 ## Reiniciar la web sin cortar el motor
 
 El motor (`server.py` + `strata-split-2` + `strata-vision`) lo lanza
@@ -370,8 +417,8 @@ Lanzamiento por tipo de `engine`:
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa) y `backups` (job en curso + lista) |
-| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes` o `cmd=delete_backup&backup=<id>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
+| `/api/state` | GET | JSON con modelos, estado del motor, RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa), `fans` (ventiladores BMC: modo, RPM por zona y estado del daemon auto) y `backups` (job en curso + lista) |
+| `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes`, `cmd=delete_backup&backup=<id>` o `cmd=set_fan&fan_mode=<auto\|standard\|full\|optimal>[&fan_enabled=<0\|1>]` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
 
 Ejemplo:
 
@@ -380,6 +427,7 @@ curl http://localhost:8090/api/state | jq '.models[] | {id, ready, running, is_b
 curl -d 'cmd=start&model=qwen4' http://localhost:8090/action
 curl -d 'cmd=set_boot&model=qwen4' http://localhost:8090/action   # carga qwen4 al reiniciar
 curl -d 'cmd=set_view&view=table' http://localhost:8090/action    # cambia la vista de la UI (se persiste en el servidor)
+curl -d 'cmd=set_fan&fan_mode=auto' http://localhost:8090/action         # ventiladores BMC: curva auto por temp de GPU
 curl -d 'cmd=backup' http://localhost:8090/action                  # crea un backup (job ~1 min)
 curl -d 'cmd=restore&backup=backup_20261217_090000&confirm=yes' http://localhost:8090/action
 ```

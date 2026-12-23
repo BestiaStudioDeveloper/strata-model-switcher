@@ -347,6 +347,181 @@ def write_ui_view(view):
         return False
 
 
+# --- Control de ventiladores por BMC (Supermicro X9SRE, IPMI OEM) -----------
+# La BMC solo admite 3 modos de ventilador — NO hay duty PWM por ventilador ni
+# por zona (verificado en banco 2026-12-22 con fw 3.50: 0x70 0x66 rechazado con
+# 0xcc en todos los formatos; 0x91 0x5A aceptado pero sin efecto; modos 0x03 y
+# 0x04 no soportados):
+#   standard=0x00 (curva termica CPU/PCH), full=0x01 (100%), optimal=0x02 (~30%).
+# El modo "auto" ajusta el modo desde la temperatura maxima de las GPUs
+# (nvidia-smi) con histeresis: silencioso en reposo, sube con carga de IA.
+# Config en STATE_DIR/fan_config.json; el modo se REAPLICA al arrancar el
+# servicio (el BMC lo pierde si se resetea o corta la alimentacion). ipmitool
+# se invoca con sudo -n (el servicio corre como david; /dev/ipmi0 es de root):
+# hace falta /etc/sudoers.d/supermicro-fans con los comandos exactos.
+FAN_FILE = STATE_DIR / "fan_config.json"
+FAN_MODES = {"standard": 0x00, "full": 0x01, "optimal": 0x02}
+FAN_BYTE2NAME = {f"{v:02x}": k for k, v in FAN_MODES.items()}
+FAN_DEFAULTS = {"enabled": True, "mode": "auto", "manual": "full",
+                "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0}
+_FAN_CACHE = {"ts": 0.0, "data": None}
+_FAN_STATE = {"daemon": False, "target": None, "last_change": None, "temps": []}
+_FANLOCK = threading.Lock()
+_IPMITOOL = shutil.which("ipmitool") or "/usr/bin/ipmitool"
+
+
+def _fan_cfg():
+    cfg = dict(FAN_DEFAULTS)
+    try:
+        cfg.update(json.loads(FAN_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    return cfg
+
+
+def _fan_cfg_write(cfg):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = FAN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        tmp.replace(FAN_FILE)
+        return True
+    except Exception:
+        return False
+
+
+def _ipmi(args, timeout=8):
+    """ipmitool via sudo -n (NOPASSWD en sudoers). None si no es alcanzable."""
+    try:
+        pr = subprocess.run(["sudo", "-n", _IPMITOOL, *args],
+                            capture_output=True, text=True, timeout=timeout)
+        return pr.stdout if pr.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def fan_snapshot():
+    """{zones: [{name, rpm, status}], mode: byte, mode_name} — cache ~8 s."""
+    now = time.time()
+    with _FANLOCK:
+        if _FAN_CACHE["data"] is not None and now - _FAN_CACHE["ts"] < 8:
+            return _FAN_CACHE["data"]
+    mode = None
+    out = _ipmi(["raw", "0x30", "0x45", "0x00"])
+    if out:
+        m = re.search(r"\b([0-9a-fA-F]{2})\b", out)
+        if m:
+            mode = m.group(1).lower()
+    zones = []
+    out = _ipmi(["sdr", "type", "Fan"])
+    if out:
+        for line in out.splitlines():
+            f = [x.strip() for x in line.split("|")]
+            if len(f) >= 5:
+                rpm = None
+                m = re.match(r"([\d.]+)", f[4])
+                if m:
+                    rpm = int(float(m.group(1)))
+                zones.append({"name": f[0], "rpm": rpm, "status": f[2]})
+    snap = {"zones": zones, "mode": mode,
+            "mode_name": FAN_BYTE2NAME.get(mode) if mode else None}
+    with _FANLOCK:
+        _FAN_CACHE["ts"], _FAN_CACHE["data"] = now, snap
+    return snap
+
+
+def fan_apply(name):
+    """Fija el modo de la BMC (standard|full|optimal). True si lo acepto."""
+    code = FAN_MODES.get(name)
+    if code is None:
+        return False
+    with _FANLOCK:
+        _FAN_CACHE["ts"] = 0.0
+    return _ipmi(["raw", "0x30", "0x45", "0x01", f"0x{code:02x}"]) is not None
+
+
+def _fan_target(tmax, cur, cfg):
+    """Curva de 3 niveles desde la temp de GPU, con histeresis."""
+    lo = float(cfg.get("optimal_below", 55))
+    hi = float(cfg.get("standard_below", 70))
+    h = float(cfg.get("hysteresis", 3))
+    if cur == "optimal":
+        if tmax >= lo + h:
+            return "standard" if tmax < hi + h else "full"
+        return "optimal"
+    if cur == "standard":
+        if tmax < lo - h:
+            return "optimal"
+        if tmax >= hi + h:
+            return "full"
+        return "standard"
+    if tmax < hi - h:  # full (o desconocido): baja al cruzar el umbral
+        return "standard" if tmax >= lo - h else "optimal"
+    return "full"
+
+
+def fan_ui_state():
+    cfg = _fan_cfg()
+    with _FANLOCK:
+        st = dict(_FAN_STATE)
+    snap = fan_snapshot()
+    return {"zones": snap["zones"], "mode": snap["mode"],
+            "mode_name": snap["mode_name"], "daemon": st,
+            "cfg": {k: cfg.get(k) for k in
+                    ("enabled", "mode", "manual", "optimal_below", "standard_below")}}
+
+
+def fan_set_action(data):
+    """cmd=set_fan: fan_mode=auto|standard|full|optimal y/o fan_enabled=0|1."""
+    cfg = _fan_cfg()
+    m = (data.get("fan_mode") or [""])[0]
+    en = (data.get("fan_enabled") or [""])[0]
+    if m:
+        if m == "auto":
+            cfg["mode"] = "auto"
+        elif m in FAN_MODES:
+            cfg["mode"] = "manual"
+            cfg["manual"] = m
+            if not fan_apply(m):
+                return False, "IPMI no accesible (sudoers/ipmitool?)"
+        else:
+            return False, "modo de ventilador no valido"
+    if en in ("0", "1"):
+        cfg["enabled"] = (en == "1")
+    if not _fan_cfg_write(cfg):
+        return False, "no se pudo guardar la config de ventiladores"
+    with _FANLOCK:
+        _FAN_CACHE["ts"] = 0.0
+    return True, ("fans: auto" if cfg["mode"] == "auto"
+                  else f"fans: manual {cfg['manual']}") + ("" if cfg["enabled"] else " (desactivado)")
+
+
+def fan_daemon():
+    """Hilo: ajusta el modo de la BMC a la temp de las GPUs si auto esta activo."""
+    while True:
+        try:
+            cfg = _fan_cfg()
+            temps = [g["temp"] for g in gpu_info() if g.get("temp") is not None]
+            on = bool(cfg.get("enabled")) and cfg.get("mode") == "auto" and bool(temps)
+            with _FANLOCK:
+                _FAN_STATE["temps"] = temps
+                _FAN_STATE["daemon"] = on
+                if not on:
+                    _FAN_STATE["target"] = None
+            if on:
+                cur = fan_snapshot().get("mode_name")
+                if cur:
+                    target = _fan_target(max(temps), cur, cfg)
+                    with _FANLOCK:
+                        _FAN_STATE["target"] = target
+                    if target != cur and fan_apply(target):
+                        with _FANLOCK:
+                            _FAN_STATE["last_change"] = time.time()
+        except Exception:
+            pass
+        time.sleep(10)
+
+
 # --- Backups desde la web (punto de rollback del stack) ---------------------
 # El panel «Backups» crea y restaura puntos de rollback del stack de trabajo
 # sin terminal:
@@ -602,6 +777,7 @@ def build_state():
         "engine": health,
         "mem": mem_info(),
         "gpus": gpu_info(),
+        "fans": fan_ui_state(),
         "load": load,
         "uptime_h": up,
         "models": models,
@@ -1056,6 +1232,21 @@ function render(){
       <span class="vwatt">${g.power.toFixed(0)}W</span>
       <span class="vtemp">${g.temp!=null?`<b>${g.temp.toFixed(0)}°C</b>`:"—"}</span></div>`;
   }).join("") : `<div class="srow"><span class="k">GPU</span> —</div>`) + `</div>`;
+  // Tarjeta de ventiladores BMC (X9SRE: solo 3 modos, sin duty PWM — ver
+  // README). auto = curva de 3 niveles por temp de GPU; rpm por zona del SDR.
+  const F = S.fans || {}, FC = F.cfg || {};
+  const fz = (F.zones || []).filter(z => z.rpm != null)
+    .map(z => `${z.name.replace("FAN ", "F")}:${z.rpm}`).join(" · ");
+  const fcur = F.mode_name || "?";
+  const ftgt = (F.daemon || {}).target;
+  const fopt = (v, sel) => `<option value="${v}"${sel ? " selected" : ""}>${v === "auto" ? "Auto" : "Manual: " + v[0].toUpperCase() + v.slice(1)}</option>`;
+  top += `<div class="stat stat2" title="Ventiladores BMC: Auto = curva por temp de GPU (Optimal bajo ${FC.optimal_below ?? 55}°C, Standard bajo ${FC.standard_below ?? 70}°C, Full por encima), con histéresis. Esta BMC no tiene duty PWM por ventilador.">
+    <div class="srow"><span class="k">fans</span>
+      <select id="fansel" class="viewsel">${fopt("auto", FC.mode === "auto")}${fopt("full", FC.mode === "manual" && FC.manual === "full")}${fopt("standard", FC.mode === "manual" && FC.manual === "standard")}${fopt("optimal", FC.mode === "manual" && FC.manual === "optimal")}</select>
+      <span class="vtemp" title="modo BMC actual${ftgt && ftgt !== fcur ? " · objetivo auto: " + ftgt : ""}">${fcur}</span>
+    </div>
+    <div class="srow"><span class="k">rpm</span> <span class="vcache">${fz || "—"}</span></div>
+  </div>`;
   // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
   // el modelo en ejecución —o el de arranque si está parado— y el desplegable.
   top += `<div class="stat" title="API del motor">:${8080}</div>`;
@@ -1180,6 +1371,7 @@ $("vgallery").addEventListener("click", (ev) => {
 });
 $("topbar").addEventListener("change", (ev) => {
   if (ev.target.id === "viewsel") setView(ev.target.value);
+  else if (ev.target.id === "fansel") doAction({cmd: "set_fan", fan_mode: ev.target.value});
 });
 
 // Panel de backups: crear + restaurar/borrar por backup (con modal).
@@ -1303,6 +1495,9 @@ class Handler(BaseHTTPRequestHandler):
                 set_message(f"vista: {v}")
             else:
                 set_message("vista no válida")
+        elif cmd == "set_fan":
+            _ok, msg = fan_set_action(data)
+            set_message(msg)
         elif cmd == "backup":
             if start_backup_job():
                 set_message("backup iniciado — tarda ~1 min")
@@ -1340,6 +1535,12 @@ if __name__ == "__main__":
             "BIND_HOST no es loopback: define UI_TOKEN (clave larga y aleatoria, "
             "p.ej. `openssl rand -hex 24`) para autenticar la web, o usa "
             "BIND_HOST=127.0.0.1. (Excepción explícita: UI_NO_AUTH=1.)")
+    # Ventiladores BMC: re-aplicar el modo manual persistido (por si el BMC se
+    # reseteo) y arrancar el daemon auto (temp de GPUs -> modo).
+    _fcfg = _fan_cfg()
+    if _fcfg.get("enabled") and _fcfg.get("mode") == "manual":
+        fan_apply(_fcfg.get("manual", "full"))
+    threading.Thread(target=fan_daemon, daemon=True).start()
     server = ThreadingHTTPServer((BIND_HOST, UI_PORT), Handler)
     if UI_TOKEN:
         auth = " · protegida con token"
