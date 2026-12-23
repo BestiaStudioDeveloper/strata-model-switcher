@@ -1023,11 +1023,13 @@ HTML = r"""<!doctype html>
   .mark { flex-shrink:0; font-size:27px; line-height:1; }
   .logo { font-weight:800; font-size:21px; letter-spacing:.2px; }
   .logo b { color: var(--accent); }
-  .host { color: var(--muted); font-size: 13px; }
+  .host { color: var(--muted); font-size: 13px; font-variant-numeric:tabular-nums; }
   /* Barra superior: UNA sola línea — tarjetas de altura igual (grid stretch).
-     RAM+cache y las GPUs van apiladas dentro de su tarjeta; cada valor
-     cambiable tiene ancho fijo (tabular-nums + min-width) para que temperatura,
-     % de uso o vatios no re-flujen el layout al refrescar. */
+     RAM+cache y las GPUs van apiladas dentro de su tarjeta; el topbar es
+     grid max-content, así que CADA valor cambiable tiene una caja de ancho
+     fijo = su peor caso (tabular-nums heredado de .stat + min-width +
+     text-align:right): si el contenido cabe siempre en la caja, la tarjeta
+     nunca cambia de ancho y no hay baile de caracteres al refrescar. */
   .topbar { display:grid; grid-auto-flow:column; grid-auto-columns:max-content;
             gap:6px; align-items:stretch; margin:14px 0 22px; overflow-x:auto; }
   .stat { background:var(--panel); border:1px solid var(--border); border-radius:10px;
@@ -1037,12 +1039,18 @@ HTML = r"""<!doctype html>
      centraba horizontalmente las filas (la cache salía centrada). */
   .stat2 { flex-direction:column; gap:5px; justify-content:center; align-items:stretch; }
   .stat2 .srow { display:flex; gap:8px; align-items:center; white-space:nowrap; }
-  .vram   { min-width:9.5ch; }
-  .vutil  { min-width:4.5ch; text-align:right; }
-  .vwatt  { min-width:4.5ch; text-align:right; }
-  .vtemp  { min-width:5ch; text-align:right; }
-  .vram2  { min-width:9ch; }
-  .vcache { min-width:6ch; }
+  .vram   { min-width:10.5ch; text-align:right; }  /* «15.7/16 GB» */
+  .vutil  { min-width:4.5ch; text-align:right; }   /* «100%» */
+  .vwatt  { min-width:4.5ch; text-align:right; }   /* «250W» */
+  .vtemp  { min-width:5ch; text-align:right; }     /* «100°C» */
+  .vram2  { min-width:14ch; text-align:right; }    /* «251.7/251.7 GB» */
+  .vcache { min-width:8ch; text-align:right; }     /* «251.7 GB» */
+  .vcpu   { min-width:12ch; text-align:right; }    /* «100% · 100°C» */
+  .vmode  { min-width:8ch; text-align:right; }     /* «standard» (modo BMC) */
+  .vrpm   { min-width:8ch; text-align:right; }     /* «3525 RPM» */
+  /* el desplegable de objetivo no debe cambiar de ancho segun la opcion
+     elegida (Auto (GPU) vs 100%): caja fija al option mas ancha */
+  select.fanslot[data-f="target"] { min-width:13ch; }
   .stat .k { color: var(--muted); }
   .bar { width:70px; height:6px; background:#1c2330; border-radius:3px; overflow:hidden; }
   .bar i { display:block; height:100%; background:var(--accent); border-radius:3px; transition:width .4s; }
@@ -1412,13 +1420,12 @@ function render(){
   $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
 
   const mem = S.mem || {};
-  // CPU arriba y RAM+cache abajo dentro de la misma tarjeta; valores con ancho
-  // fijo para que el refresh no re-fluya la barra.
+  // CPU arriba y RAM+cache abajo dentro de la misma tarjeta; sin barras de
+  // progreso (el usuario las pidió fuera) y cada valor con caja de ancho fijo
+  // para que el refresh no re-fluya nada.
   const cpu = S.cpu || {};
-  let top = `<div class="stat stat2"><div class="srow"><span class="k">CPU</span> <span class="vram2">${cpu.usage != null ? cpu.usage.toFixed(0) + "%" : "—"}${cpu.temp != null ? ` · <b>${cpu.temp.toFixed(0)}°C</b>` : ""}</span>
-    <div class="bar"><i style="width:${cpu.usage ?? 0}%"></i></div></div>
-    <div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span>
-    <div class="bar"><i style="width:${mem.total ? (mem.used/mem.total*100).toFixed(0) : 0}%"></i></div></div>
+  let top = `<div class="stat stat2"><div class="srow"><span class="k">CPU</span> <span class="vcpu">${cpu.usage != null ? cpu.usage.toFixed(0) + "%" : "—"}${cpu.temp != null ? ` · <b>${cpu.temp.toFixed(0)}°C</b>` : ""}</span></div>
+    <div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span></div>
     <div class="srow"><span class="k">CACHE</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
   // Las GPUs, una arriba de otra, dentro de una sola tarjeta.
   const gs = S.gpus || [];
@@ -1442,12 +1449,12 @@ function render(){
     const tg = String(s.target ?? "auto");
     return `<div class="srow">
       <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
-      <span class="vtemp" title="RPM de ${s.connector}">${rpmOf(s.connector)}</span>
+      <span class="vrpm" title="RPM de ${s.connector}">${rpmOf(s.connector)}</span>
       <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     </div>`;
   }).join("");
   top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo).">
-    <div class="srow"><span class="k">fans</span> <span class="vtemp" title="modo BMC actual${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
+    <div class="srow"><span class="k">fans</span> <span class="vmode" title="modo BMC actual${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
     ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
   </div>`;
   // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
