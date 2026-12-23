@@ -297,6 +297,15 @@ alimentación). Las líneas se **siembran solas** con los ventiladores conectado
 que detecte el SDR, y los que se conecten después **añaden fila automáticamente**
 (p.ej. los ventiladores de GPU al montarlos).
 
+**Tope nocturno**: dentro de la ventana `night` (por defecto **22:00-08:00**,
+configurable; cruza medianoche) el modo efectivo **no puede pasar de
+`night.cap`** (por defecto `standard`) aunque algún ventilador lo pida más
+alto. Motivo, medido el 2026-12-23: `full` lleva el ventilador de alto flujo
+de FAN A a **6900 RPM** (mucho ruido de noche), mientras `standard` ≈ **3900
+RPM** y `optimal` ≈ 4050 — el tope por defecto deja el ruido nocturno en
+~4000 RPM. FAN 4 (chasis): 1950 / ~1200 / 1275 RPM en full / standard /
+optimal. El tope se aplica a TODAS las filas (también a los % fijos).
+
 **Esta BMC no tiene duty PWM por ventilador ni por zona** (verificado en banco
 el 2026-12-22 con fw 3.50: `0x30 0x70 0x66` rechazado con `0xcc` en todos los
 formatos; `0x30 0x91 0x5A` aceptado pero sin efecto; los modos `0x03`/`0x04`
@@ -309,14 +318,18 @@ La configuración vive en `$MODELCTL_STATE_DIR/fan_config.json`:
 ```json
 {"enabled": true,
  "slots": [{"connector": "FAN 4", "target": "auto"},
-           {"connector": "FAN A", "target": "auto"}],
- "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0}
+           {"connector": "FAN A", "target": "autocpu"}],
+ "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0,
+ "cpu_optimal_below": 50.0, "cpu_standard_below": 65.0,
+ "night": {"start": "22:00", "end": "08:00", "cap": "standard"}}
 ```
 
-`target` es `auto` o `"30"|"50"|"75"|"100"`. Con `enabled: false` el daemon no
-toca nada. La API: `cmd=set_fan_slot&index=<n>&connector=<FAN x>|target=<v>`,
+`target` es `auto`, `autocpu` o `"30"|"50"|"75"|"100"`. Con `enabled: false`
+el daemon no toca nada; con `night.cap` ausente o inválido no hay tope. La
+API: `cmd=set_fan_slot&index=<n>&connector=<FAN x>|target=<v>`,
 `cmd=set_fan&fan_enabled=<0|1>` (más `fan_mode` legado) y el campo `fans` de
-`/api/state` (incluye `slots`). Las claves legadas `mode`/`manual` se ignoran.
+`/api/state` (incluye `slots` y `night`). Las claves legadas `mode`/`manual`
+se ignoran.
 
 ### Requisito: sudoers
 

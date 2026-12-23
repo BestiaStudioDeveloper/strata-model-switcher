@@ -401,7 +401,8 @@ FAN_TARGETS = ("auto", "autocpu", "30", "50", "75", "100")
 FAN_RANK = {"optimal": 0, "standard": 1, "full": 2}
 FAN_DEFAULTS = {"enabled": True, "slots": None,
                 "optimal_below": 55.0, "standard_below": 70.0, "hysteresis": 3.0,
-                "cpu_optimal_below": 50.0, "cpu_standard_below": 65.0}
+                "cpu_optimal_below": 50.0, "cpu_standard_below": 65.0,
+                "night": {"start": "22:00", "end": "08:00", "cap": "standard"}}
 _FAN_CACHE = {"ts": 0.0, "data": None}
 _FAN_STATE = {"daemon": False, "target": None, "last_change": None,
               "temps": [], "cpu": None}
@@ -533,10 +534,30 @@ def _fan_target_cpu(cpu, cur, cfg):
                       float(cfg.get("cpu_standard_below", 65)), float(cfg.get("hysteresis", 3)))
 
 
+def _fan_in_night(cfg):
+    """True si ahora esta dentro de la ventana nocturna night.start..night.end
+    (cruza medianoche si start > end). Config: {"start": "22:00", "end": "08:00",
+    "cap": "standard"}."""
+    night = cfg.get("night") or {}
+    try:
+        sh, sm = (int(x) for x in str(night.get("start", "")).split(":"))
+        eh, em = (int(x) for x in str(night.get("end", "")).split(":"))
+    except Exception:
+        return False
+    now = time.localtime()
+    t = now.tm_hour * 60 + now.tm_min
+    s, e = sh * 60 + sm, eh * 60 + em
+    if s == e:
+        return False
+    return (t >= s or t < e) if s > e else (s <= t < e)
+
+
 def _fan_effective_mode(cfg, curve_gpu, curve_cpu):
     """Modo que satisface a todos los ventiladores: MAXIMO de los modos de cada
     fila (objetivo % fijo -> modo mas proximo; auto -> curva de temp de GPU;
-    autocpu -> curva de temp de CPU). Sin filas: la curva de GPU."""
+    autocpu -> curva de temp de CPU). Sin filas: la curva de GPU. De noche el
+    resultado se TOPEA a night.cap (p.ej. 'standard' ~= 3900-4000 RPM en vez
+    de 6900 en full) para bajar el ruido horario nocturno."""
     modes = []
     for s in (cfg.get("slots") or []):
         t = str(s.get("target", "auto"))
@@ -548,9 +569,13 @@ def _fan_effective_mode(cfg, curve_gpu, curve_cpu):
             m = curve_gpu
         if m:
             modes.append(m)
-    if not modes:
-        return curve_gpu
-    return max(modes, key=lambda m: FAN_RANK.get(m, -1))
+    eff = max(modes, key=lambda m: FAN_RANK.get(m, -1)) if modes else curve_gpu
+    night = cfg.get("night") or {}
+    cap = night.get("cap")
+    if (eff and cap in FAN_RANK and _fan_in_night(cfg)
+            and FAN_RANK[eff] > FAN_RANK[cap]):
+        eff = cap
+    return eff
 
 
 def _fan_ensure_slots(cfg, snap):
@@ -594,7 +619,7 @@ def fan_ui_state():
         st = dict(_FAN_STATE)
     return {"zones": snap["zones"], "mode": snap["mode"],
             "mode_name": snap["mode_name"], "cpu_temp": snap.get("cpu_temp"),
-            "daemon": st,
+            "daemon": st, "night": cfg.get("night"),
             "slots": cfg.get("slots") or [],
             "cfg": {k: cfg.get(k) for k in ("enabled", "optimal_below",
                                             "standard_below", "cpu_optimal_below",
@@ -1459,8 +1484,8 @@ function render(){
       <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     </div>`;
   }).join("");
-  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo).">
-    <div class="srow"><span class="k">fans</span> <span class="vmode" title="modo BMC actual${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
+  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo). De noche (night) el modo se topea para bajar el ruido.">
+    <div class="srow"><span class="k">fans</span> <span class="vmode" title="modo BMC actual${F.cpu_temp != null ? " · CPU " + F.cpu_temp + "°C" : ""}${(F.night || {}).cap && (F.night || {}).start ? " · nocturno " + F.night.start + "-" + F.night.end + " · tope " + F.night.cap : ""}${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
     ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
   </div>`;
   // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
