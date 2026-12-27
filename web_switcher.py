@@ -232,6 +232,92 @@ def cpu_usage():
         return round(max(0.0, min(100.0, (1 - di / dt) * 100)), 1)
 
 
+# --- Red: enlace por defecto + throughput RX/TX ----------------------------
+# Mismo patrón delta que cpu_usage(): se mide entre la lectura anterior y la
+# actual. La interfaz es la de la ruta por defecto (caché ~10 s; se puede forzar
+# con NET_IFACE). Bajada = RX, subida = TX, en MB/s.
+_NET_PREV = {"t": None, "rx": None, "tx": None}
+_NETLOCK = threading.Lock()
+_NET_IFACE = {"iface": None, "ts": 0.0}
+
+
+def _default_iface():
+    """Interfaz de la ruta por defecto (NET_IFACE la fuerza si se define)."""
+    forced = os.environ.get("NET_IFACE", "").strip()
+    if forced:
+        return forced
+    now = time.time()
+    if _NET_IFACE["iface"] and now - _NET_IFACE["ts"] < 10:
+        return _NET_IFACE["iface"]
+    iface = None
+    try:  # ruta por defecto en /proc/net/route (Destination == 00000000)
+        with open("/proc/net/route") as fh:
+            next(fh, None)
+            for line in fh:
+                f = line.split()
+                if len(f) >= 2 and f[1] == "00000000":
+                    iface = f[0]
+                    break
+    except Exception:
+        pass
+    if iface is None:  # fallback: primera interfaz no-loopback en estado up
+        try:
+            for d in sorted(Path("/sys/class/net").iterdir()):
+                if d.name == "lo":
+                    continue
+                try:
+                    if (d / "operstate").read_text().strip() == "up":
+                        iface = d.name
+                        break
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    _NET_IFACE.update(iface=iface, ts=now)
+    return iface
+
+
+def net_info():
+    """Enlace (iface, estado, velocidad) y throughput RX/TX en MB/s desde la
+    lectura anterior. rx_mbs/tx_mbs son None la primera muestra (sin delta)."""
+    iface = _default_iface()
+    if not iface:
+        return {"iface": None}
+    out = {"iface": iface}
+    try:
+        out["operstate"] = (Path("/sys/class/net") / iface / "operstate").read_text().strip()
+    except Exception:
+        out["operstate"] = None
+    try:
+        sp = int((Path("/sys/class/net") / iface / "speed").read_text().strip())
+        out["speed_mbps"] = sp if sp > 0 else None
+    except Exception:
+        out["speed_mbps"] = None
+    rx = tx = None
+    try:  # contadores RX/TX de esta interfaz en /proc/net/dev
+        for line in open("/proc/net/dev"):
+            name, sep, rest = line.partition(":")
+            if sep and name.strip() == iface:
+                f = rest.split()
+                rx, tx = int(f[0]), int(f[8])
+                break
+    except Exception:
+        pass
+    with _NETLOCK:
+        pt, prx, ptx = _NET_PREV["t"], _NET_PREV["rx"], _NET_PREV["tx"]
+        _NET_PREV.update(t=time.time(), rx=rx, tx=tx)
+        if None not in (pt, prx, ptx, rx, tx):
+            dt = _NET_PREV["t"] - pt
+            if dt > 0:
+                out["rx_mbs"] = round(max(0.0, rx - prx) / dt / 1e6, 1)
+                out["tx_mbs"] = round(max(0.0, tx - ptx) / dt / 1e6, 1)
+            else:
+                out["rx_mbs"] = out["tx_mbs"] = None
+        else:
+            out["rx_mbs"] = out["tx_mbs"] = None
+    return out
+
+
 def read_tail(model_id, lines=10):
     log_path = STATE_DIR / f"{model_id}.log"
     if not log_path.exists():
@@ -1003,6 +1089,7 @@ def build_state():
         "mem": mem_info(),
         "gpus": gpu_info(),
         "cpu": {"usage": cpu_usage(), "temp": fan_snapshot().get("cpu_temp")},
+        "net": net_info(),
         "fans": fan_ui_state(),
         "load": load,
         "uptime_h": up,
@@ -1078,6 +1165,8 @@ HTML = r"""<!doctype html>
   .vcpu   { min-width:12ch; text-align:right; }    /* «100% · 100°C» */
   .vmode  { min-width:8ch; text-align:right; }     /* «standard» (modo BMC) */
   .vrpm   { min-width:8ch; text-align:right; }     /* «3525 RPM» */
+  .vnet   { min-width:10ch; text-align:right; }    /* «125.0 MB/s» (bajada/subida) */
+  .vnetlink { min-width:16ch; text-align:right; }  /* «eno1 · 1000 Mb/s» (enlace) */
   /* el desplegable de objetivo no debe cambiar de ancho segun la opcion
      elegida (Auto (GPU) vs 100%): caja fija al option mas ancha */
   select.fanslot[data-f="target"] { min-width:13ch; }
@@ -1485,14 +1574,26 @@ function render(){
     </div>`;
   }).join("");
   top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo). De noche (night) el modo se topea para bajar el ruido.">
-    <div class="srow"><span class="k">fans</span> <span class="vmode" title="modo BMC actual${F.cpu_temp != null ? " · CPU " + F.cpu_temp + "°C" : ""}${(F.night || {}).cap && (F.night || {}).start ? " · nocturno " + F.night.start + "-" + F.night.end + " · tope " + F.night.cap : ""}${(F.daemon || {}).target && (F.daemon || {}).target !== (F.mode_name || "") ? " · objetivo: " + (F.daemon || {}).target : ""}">${F.mode_name ?? "?"}</span></div>
     ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
   </div>`;
   // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
   // el modelo en ejecución —o el de arranque si está parado— y el desplegable.
-  top += `<div class="stat stat2" title="API del motor"><div class="srow"><span class="k">API</span></div><div class="srow">:8080</div></div>`;
-  top += `<div class="stat stat2" title="modelo en ejecución (o de arranque)"><div class="srow"><span class="k">MODELO</span></div><div class="srow">${esc(S.active || S.boot_model || "\u2014")}</div></div>`;
+  top += `<div class="stat stat2" title="modelo en ejecución (o de arranque) · API del motor"><div class="srow"><span class="k">MODELO</span> ${esc(S.active || S.boot_model || "\u2014")}</div><div class="srow"><span class="k">API</span> :8080</div></div>`;
   top += `<div class="stat stat2" title="vista de la UI"><div class="srow"><span class="k">VISTA</span></div><div class="srow"><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.short}</option>`).join("")}</select></div></div>`;
+  // Tarjeta de RED: enlace de la ruta por defecto + throughput RX/TX (la
+  // ventana ~5 s anterior). Bajada = RX, subida = TX; la 1ª muestra sale «—».
+  const N = S.net || {};
+  const nrate = (v) => v != null ? `${v.toFixed(1)} MB/s` : "—";
+  const nspd = N.speed_mbps != null
+    ? (N.speed_mbps >= 1000 ? `${N.speed_mbps / 1000} Gb/s` : `${N.speed_mbps} Mb/s`) : "";
+  const nlink = N.iface
+    ? `${N.iface}${N.operstate && N.operstate !== "up" ? ` · ${N.operstate}` : ""}${nspd ? ` · ${nspd}` : ""}`
+    : "sin enlace";
+  top += `<div class="stat stat2" title="Interfaz de la ruta por defecto. Bajada = RX, subida = TX (MB/s), medidas en la ventana ~5 s anterior; la primera muestra sale en «—».">
+    <div class="srow"><span class="k">RED</span> <span class="vnetlink">${esc(nlink)}</span></div>
+    <div class="srow"><span class="k">BAJADA</span> <span class="vnet">${nrate(N.rx_mbs)}</span></div>
+    <div class="srow"><span class="k">SUBIDA</span> <span class="vnet">${nrate(N.tx_mbs)}</span></div>
+  </div>`;
   $("topbar").innerHTML = top;
 
   renderModels();

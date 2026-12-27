@@ -26,6 +26,11 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   load average, uptime, cada GPU (`nvidia-smi`:
   VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C / rojo >85 °C)
   y salud del API del motor (`:8080/health`).
+- **Tarjeta de Red**: el enlace de la ruta por defecto (interfaz, estado y
+  velocidad negociada) y el throughput **bajada/subida** (RX/TX en MB/s) de la
+  ventana ~5 s anterior; la interfaz se puede forzar con `NET_IFACE`.
+- **MODELO + API en una tarjeta**: el modelo en ejecución (o de arranque) y el
+  puerto del API (`:8080`) van juntos en la barra superior.
 - **Ventiladores BMC** (Supermicro X9): tarjeta en la barra superior con **una
   línea por ventilador** — conector de placa, RPM en vivo y objetivo (Auto (GPU) =
   curva por temperatura de GPU, Auto (CPU) = curva por temperatura de CPU, o % fijo) — con persistencia entre reinicios
@@ -122,6 +127,7 @@ systemctl --user enable --now strata-switcher
 | `M5N_CTX` | `131072` | (solo m5n) contexto del servidor m5n al arrancar |
 | `MG_CTX` | `262144` | (solo mg) contexto del servidor mg al arrancar (hasta 1048576) |
 | `BOOT_MODEL` | `edge0` | Modelo de arranque si no hay fichero `boot_model` ni se elige en la web |
+| `NET_IFACE` | (auto) | Interfaz de la tarjeta «Red»; por defecto, la de la ruta por defecto |
 | `BACKUP_DIR` | `~/ops/backups/switcher-web` | Carpeta donde el panel «Backups» guarda los backups |
 | `BACKUP_KEEP` | `5` | Cuántos backups conservar (el más nuevo primero; `0` = todos) |
 | `STRATA_DIR` | `~/ai/strata-v0.2.9` | Checkout de Strata que se incluye en los backups |
