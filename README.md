@@ -14,7 +14,7 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
 ## Qué hace
 
 - Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado).
-- **Múltiples vistas de los modelos** (menú «Vista» en la barra superior y
+- **Múltiples vistas de los modelos** (selector de vista en la línea superior y
   pestaña «Vistas» con galería de previsualizaciones): tarjetas, agrupada por
   motor, tabla compacta o mini — la preferencia se guarda en el servidor
   (ver [Vistas](#vistas-elige-cómo-mostrar-los-modelos)).
@@ -22,17 +22,18 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   `model.json` (o `profile.json`) aparece en la UI sin tocar código ni reiniciar.
 - Botones *Activar* / *Detener* con modal de confirmación; carga y descarga en vivo.
 - Barra de progreso de descarga por tarjeta (GB de GGUF en disco).
-- Estado global: **CPU** (uso % y temperatura del sensor BMC), RAM (usada/cached),
-  load average, uptime, cada GPU (`nvidia-smi`:
-  VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C / rojo >85 °C)
-  y salud del API del motor (`:8080/health`).
-- **Tarjeta de Red**: el enlace de la ruta por defecto (interfaz, estado y
-  velocidad negociada) y el throughput **bajada/subida** (RX/TX en MB/s) de la
-  ventana ~5 s anterior; la interfaz se puede forzar con `NET_IFACE`.
-- **MODELO + API en una tarjeta**: el modelo en ejecución (o de arranque) y el
-  puerto del API (`:8080`) van juntos en la barra superior.
+- **Línea superior**: load average, uptime, el **modelo** en ejecución (o de
+  arranque) y el **API** (`:8080`), con el **selector de vista** pegado a la
+  derecha.
+- **Tarjeta de estado** (una sola): **CPU** (uso % y temp del sensor BMC),
+  **RAM** (usada/total) y **cache** en una línea; debajo cada **GPU**
+  (`nvidia-smi`: VRAM, uso, vatios y **temperatura**, con aviso ámbar >75 °C /
+  rojo >85 °C); y al final la **RED** — enlace de la ruta por defecto (velocidad
+  negociada) y throughput **bajada/subida** (RX/TX en MB/s) de la ventana ~5 s
+  anterior. La interfaz se puede forzar con `NET_IFACE`.
 - **Ventiladores BMC** (Supermicro X9): tarjeta en la barra superior con **una
-  línea por ventilador** — conector de placa, RPM en vivo y objetivo (Auto (GPU) =
+  línea por ventilador conectado** (los conectores sin lectura de RPM, p.ej. FAN A
+  desconectado, no se muestran) — conector de placa, RPM en vivo y objetivo (Auto (GPU) =
   curva por temperatura de GPU, Auto (CPU) = curva por temperatura de CPU, o % fijo) — con persistencia entre reinicios
   (ver [Ventiladores BMC](#ventiladores-bmc)).
 - **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
@@ -178,8 +179,8 @@ Ejemplos en `templates/`: `model.strata.json` y `model.ink2.json`.
 ## Vistas (elige cómo mostrar los modelos)
 
 Con nueve o más modelos las tarjetas se acumulan en la pantalla. La UI trae
-**cuatro presentaciones** de los mismos datos y se elige desde el **menú
-«Vista»** de la barra superior o desde la pestaña **«Vistas»**: una galería con
+**cuatro presentaciones** de los mismos datos y se elige desde el **selector de
+vista** de la línea superior o desde la pestaña **«Vistas»**: una galería con
 una previsualización en vivo de cada una y su botón *Usar esta vista*.
 
 <img width="2112" height="1926" alt="image" src="https://github.com/user-attachments/assets/702954dd-a82e-46db-b108-5ebe88752b8f" />

@@ -1141,6 +1141,8 @@ HTML = r"""<!doctype html>
   .logo { font-weight:800; font-size:21px; letter-spacing:.2px; }
   .logo b { color: var(--accent); }
   .host { color: var(--muted); font-size: 13px; font-variant-numeric:tabular-nums; }
+  #hostline { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+  #hostline .k { color: var(--muted); }
   /* Barra superior: UNA sola línea — tarjetas de altura igual (grid stretch).
      RAM+cache y las GPUs van apiladas dentro de su tarjeta; el topbar es
      grid max-content, así que CADA valor cambiable tiene una caja de ancho
@@ -1536,19 +1538,27 @@ function showTab(t){
 }
 
 function render(){
-  $("hostline").textContent = `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`;
+  // Línea superior: load/uptime + modelo en ejecución (o de arranque) + API y,
+  // pegado a la derecha, el selector de vista (sustituye a la tarjeta VISTA).
+  $("hostline").innerHTML =
+    `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`
+    + ` · <span class="k">MODELO</span> ${esc(S.active || S.boot_model || "\u2014")}`
+    + ` · <span class="k">API</span> :8080`
+    + ` <select id="viewsel" class="viewsel" title="vista de la UI (cómo se muestran los modelos)">`
+    + `${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${esc(v.short)}</option>`).join("")}</select>`;
 
   const mem = S.mem || {};
-  // CPU arriba y RAM+cache abajo dentro de la misma tarjeta; sin barras de
-  // progreso (el usuario las pidió fuera) y cada valor con caja de ancho fijo
-  // para que el refresh no re-fluya nada.
   const cpu = S.cpu || {};
-  let top = `<div class="stat stat2"><div class="srow"><span class="k">CPU</span> <span class="vcpu">${cpu.usage != null ? cpu.usage.toFixed(0) + "%" : "—"}${cpu.temp != null ? ` · <b>${cpu.temp.toFixed(0)}°C</b>` : ""}</span></div>
-    <div class="srow"><span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span></div>
-    <div class="srow"><span class="k">CACHE</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div></div>`;
-  // Las GPUs, una arriba de otra, dentro de una sola tarjeta.
+  const N = S.net || {};
+  const nrate = (v) => v != null ? v.toFixed(1) : "—";
+  const nspd = N.speed_mbps != null
+    ? (N.speed_mbps >= 1000 ? `${N.speed_mbps / 1000} Gb/s` : `${N.speed_mbps} Mb/s`) : "";
+  // Tarjeta principal: CPU+RAM+cache en UNA línea, las GPU debajo y la RED al
+  // final (enlace + bajada/subida). Valores con caja de ancho fijo (anti-jitter).
+  let top = `<div class="stat stat2">
+    <div class="srow"><span class="k">CPU</span> <span class="vcpu">${cpu.usage != null ? cpu.usage.toFixed(0) + "%" : "—"}${cpu.temp != null ? ` · <b>${cpu.temp.toFixed(0)}°C</b>` : ""}</span> <span class="k">RAM</span> <span class="vram2">${mem.used ?? "?"}/${mem.total ?? "?"} GB</span> <span class="k">CACHE</span> <span class="vcache">${mem.cached ?? "?"} GB</span></div>`;
   const gs = S.gpus || [];
-  top += `<div class="stat stat2">` + (gs.length ? gs.map(g => {
+  top += gs.length ? gs.map(g => {
     const hot = g.util > 50 || (g.temp ?? 0) > 75;
     const crit = (g.temp ?? 0) > 85;
     const nm = g.short || "GPU";
@@ -1557,15 +1567,23 @@ function render(){
       <span class="vutil">${g.util.toFixed(0)}%</span>
       <span class="vwatt">${g.power.toFixed(0)}W</span>
       <span class="vtemp">${g.temp!=null?`<b>${g.temp.toFixed(0)}°C</b>`:"—"}</span></div>`;
-  }).join("") : `<div class="srow"><span class="k">GPU</span> —</div>`) + `</div>`;
+  }).join("") : `<div class="srow"><span class="k">GPU</span> —</div>`;
+  // RED al final de la tarjeta: enlace (velocidad negociada) + bajada (RX) / subida (TX).
+  top += `<div class="srow" title="Interfaz ${esc(N.iface || "—")}${N.operstate && N.operstate !== "up" ? " · " + N.operstate : ""} · bajada = RX, subida = TX (MB/s), ventana ~5 s.">
+    <span class="k">RED</span> <span>${nspd || "—"}</span> ↓ <span class="vnet">${nrate(N.rx_mbs)} MB/s</span> ↑ <span class="vnet">${nrate(N.tx_mbs)} MB/s</span></div>`;
+  top += `</div>`;
   // Tarjeta de ventiladores BMC (X9SRE): una fila por ventilador (slot) —
   // desplegable de conector de placa + RPM en vivo + objetivo (Auto = curva
   // por temp de GPU, o % fijo; el modo BMC satisface al mas exigente).
   const F = S.fans || {};
   const conns = (F.zones || []).map(z => z.name);
-  const rpmOf = c => { const z = (F.zones || []).find(x => x.name === c); return z && z.rpm != null ? z.rpm + " RPM" : "—"; };
+  const zoneRpm = c => { const z = (F.zones || []).find(x => x.name === c); return z ? z.rpm : null; };
+  const rpmOf = c => { const r = zoneRpm(c); return r != null ? r + " RPM" : "—"; };
   const TGT = [["auto", "Auto (GPU)"], ["autocpu", "Auto (CPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
-  const srows = (F.slots || []).map((s, i) => {
+  // Solo ventiladores CONECTADOS (zona con lectura de RPM): oculta conectores
+  // vacíos como FAN A. El índice i se conserva para set_fan_slot.
+  const live = (F.slots || []).map((s, i) => ({ s, i })).filter(x => zoneRpm(x.s.connector) != null);
+  const srows = live.map(({ s, i }) => {
     const tg = String(s.target ?? "auto");
     return `<div class="srow">
       <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
@@ -1573,26 +1591,8 @@ function render(){
       <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
     </div>`;
   }).join("");
-  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo). De noche (night) el modo se topea para bajar el ruido.">
-    ${srows || `<div class="srow"><span class="k">sin ventiladores detectados</span></div>`}
-  </div>`;
-  // Tarjetas mínimas (para monitores verticales estrechos): solo el puerto,
-  // el modelo en ejecución —o el de arranque si está parado— y el desplegable.
-  top += `<div class="stat stat2" title="modelo en ejecución (o de arranque) · API del motor"><div class="srow"><span class="k">MODELO</span> ${esc(S.active || S.boot_model || "\u2014")}</div><div class="srow"><span class="k">API</span> :8080</div></div>`;
-  top += `<div class="stat stat2" title="vista de la UI"><div class="srow"><span class="k">VISTA</span></div><div class="srow"><select id="viewsel" class="viewsel">${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${v.short}</option>`).join("")}</select></div></div>`;
-  // Tarjeta de RED: enlace de la ruta por defecto + throughput RX/TX (la
-  // ventana ~5 s anterior). Bajada = RX, subida = TX; la 1ª muestra sale «—».
-  const N = S.net || {};
-  const nrate = (v) => v != null ? `${v.toFixed(1)} MB/s` : "—";
-  const nspd = N.speed_mbps != null
-    ? (N.speed_mbps >= 1000 ? `${N.speed_mbps / 1000} Gb/s` : `${N.speed_mbps} Mb/s`) : "";
-  const nlink = N.iface
-    ? `${N.iface}${N.operstate && N.operstate !== "up" ? ` · ${N.operstate}` : ""}${nspd ? ` · ${nspd}` : ""}`
-    : "sin enlace";
-  top += `<div class="stat stat2" title="Interfaz de la ruta por defecto. Bajada = RX, subida = TX (MB/s), medidas en la ventana ~5 s anterior; la primera muestra sale en «—».">
-    <div class="srow"><span class="k">RED</span> <span class="vnetlink">${esc(nlink)}</span></div>
-    <div class="srow"><span class="k">BAJADA</span> <span class="vnet">${nrate(N.rx_mbs)}</span></div>
-    <div class="srow"><span class="k">SUBIDA</span> <span class="vnet">${nrate(N.tx_mbs)}</span></div>
+  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador conectado. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo). De noche (night) el modo se topea para bajar el ruido.">
+    ${srows || `<div class="srow"><span class="k">sin ventiladores conectados</span></div>`}
   </div>`;
   $("topbar").innerHTML = top;
 
@@ -1718,6 +1718,10 @@ $("topbar").addEventListener("change", (ev) => {
     doAction(f === "connector" ? {cmd: "set_fan_slot", index: i, connector: ev.target.value}
                                : {cmd: "set_fan_slot", index: i, target: ev.target.value});
   }
+});
+// El selector de vista vive ahora en la línea superior (#hostline), fuera del topbar.
+$("hostline").addEventListener("change", (ev) => {
+  if (ev.target.id === "viewsel") setView(ev.target.value);
 });
 
 // Panel de backups: crear + restaurar/borrar por backup (con modal).
