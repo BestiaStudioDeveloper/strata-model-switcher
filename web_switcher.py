@@ -1401,11 +1401,11 @@ function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 // servidor (cmd=set_view → STATE_DIR/ui_view) y llega en S.view.
 const VIEWS = [
   {id:"cards",   name:"Tarjetas",           short:"Tarjetas",  desc:"La vista de siempre: tarjetas completas con descripción, chips y tiempos de carga. Cómoda con pocos modelos."},
-  {id:"grouped", name:"Agrupada por motor", short:"Por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg). Ordena la pantalla cuando se acumulan modelos."},
+  {id:"grouped", name:"Agrupada por motor", short:"Por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg, ds41). Ordena la pantalla cuando se acumulan modelos."},
   {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
   {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
 ];
-const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer"};
+const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer", ds41:"DeepSeek V4.1"};
 const ENGINE_ORDER = ["strata","ink2","m5n","mg"];
 const collapsedEngines = new Set();
 let curTab = "modelos";
