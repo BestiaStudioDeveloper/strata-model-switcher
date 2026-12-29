@@ -13,7 +13,9 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
 
 ## Qué hace
 
-- Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado).
+- Muestra una tarjeta por modelo detectado (nombre, quant, descripción, chips, estado y
+  **unidad de almacenamiento**: disco/partición con modelo y tamaño leídos de `/sys`,
+  cifs/nfs/autofs con su origen, y la ruta completa en el tooltip).
 - **Múltiples vistas de los modelos** (selector de vista en la línea superior y
   pestaña «Vistas» con galería de previsualizaciones): tarjetas, agrupada por
   motor, tabla compacta o mini — la preferencia se guarda en el servidor
@@ -457,7 +459,7 @@ Lanzamiento por tipo de `engine`:
 | Endpoint | Método | Descripción |
 |---|---|---|
 | `/` | GET | HTML de la UI (con estado inicial embebido) |
-| `/api/state` | GET | JSON con modelos, estado del motor, CPU (`usage` %, `temp` °C del sensor BMC), RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), log, `view` (vista de la UI activa), `fans` (ventiladores BMC: modo BMC, RPM por conector, `cpu_temp`, `slots` y estado del daemon) y `backups` (job en curso + lista) |
+| `/api/state` | GET | JSON con modelos, estado del motor, CPU (`usage` %, `temp` °C del sensor BMC), RAM, GPUs (incl. `temp`), tiempos de carga (`last_load_dur`, `last_load_ts`, `load_elapsed`, `load_eta`), `storage` por modelo (unidad donde vive: `dev`, `mount`, `fs`, `label`, `path`), log, `view` (vista de la UI activa), `fans` (ventiladores BMC: modo BMC, RPM por conector, `cpu_temp`, `slots` y estado del daemon) y `backups` (job en curso + lista) |
 | `/action` | POST | `cmd=stop`, `cmd=start&model=<id>`, `cmd=set_boot&model=<id>`, `cmd=set_view&view=<cards\|grouped\|table\|mini>`, `cmd=backup`, `cmd=restore&backup=<id>&confirm=yes`, `cmd=delete_backup&backup=<id>` o `cmd=set_fan_slot&index=<n>&connector=<FAN x>` / `cmd=set_fan_slot&index=<n>&target=<auto\|autocpu\|30\|50\|75\|100>`, `cmd=set_fan&fan_enabled=<0\|1>` (form-urlencoded). `set_boot` guarda el modelo de arranque (no lo carga ya); `set_view` guarda la vista de la UI; `restore` exige `confirm=yes` |
 
 Ejemplo:

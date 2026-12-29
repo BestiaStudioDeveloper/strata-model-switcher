@@ -116,6 +116,88 @@ def discover_models():
     return out
 
 
+# --- unidad de almacenamiento de cada modelo (chip en las tarjetas) ---
+_MOUNT_TTL = 30.0
+_MOUNT_CACHE = {"t": 0.0, "rows": None}
+_DEV_CACHE: dict = {}
+
+
+def _mount_rows():
+    """(punto_montaje, source, fstype) desde mountinfo; caché 30 s.
+    El punto de montaje más largo gana; autofs queda detrás (lo eclipsa
+    el montaje real, p.ej. cifs cuando el servidor se enciende)."""
+    now = time.time()
+    if _MOUNT_CACHE["rows"] is not None and now - _MOUNT_CACHE["t"] < _MOUNT_TTL:
+        return _MOUNT_CACHE["rows"]
+    rows = []
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+            for line in fh:
+                p = line.split()
+                if "-" not in p:
+                    continue
+                i = p.index("-")
+                target = p[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+                rows.append((target, p[i + 2], p[i + 1]))
+    except Exception:
+        rows = []
+    rows.sort(key=lambda r: (-len(r[0]), r[2] == "autofs"))
+    _MOUNT_CACHE["rows"] = rows
+    _MOUNT_CACHE["t"] = now
+    return rows
+
+
+def _disk_label(name):
+    """'ST500DM002 466G HDD' leyendo /sys para sdb8 / nvme0n1p8 (con caché)."""
+    if name in _DEV_CACHE:
+        return _DEV_CACHE[name]
+    label = ""
+    try:
+        base = re.sub(r"p\d+$", "", name) if name.startswith("nvme") else re.sub(r"\d+$", "", name)
+        d = Path("/sys/block") / base
+        model = ""
+        for cand in (d / "device" / "model", d / "model"):
+            if cand.exists():
+                model = cand.read_text(encoding="utf-8", errors="replace").strip()
+                break
+        size_gb = 0.0
+        sp = d / "size"
+        if sp.exists():
+            size_gb = int(sp.read_text()) * 512 / 1e9
+        rp = d / "queue" / "rotational"
+        rot = rp.read_text().strip() == "1" if rp.exists() else True
+        label = " ".join(p for p in (model, f"{size_gb:.0f}G" if size_gb else "",
+                                     "HDD" if rot else "SSD") if p)
+    except Exception:
+        label = ""
+    _DEV_CACHE[name] = label
+    return label
+
+
+def storage_info(path):
+    """Unidad que contiene `path` (resuelto con realpath):
+    {dev, mount, fs, label, path}."""
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return None
+    for target, source, fstype in _mount_rows():
+        if real == target or real.startswith(target.rstrip("/") + "/"):
+            if fstype == "autofs":
+                return {"dev": "", "mount": target, "fs": fstype,
+                        "label": "autofs \u00b7 sin montar", "path": real}
+            if fstype in ("cifs", "smb3", "nfs", "nfs4", "9p", "sshfs", "fusevfs"):
+                dev, label = "", f"{fstype} \u00b7 {source}"
+            elif source.startswith("/dev/"):
+                dev = source.rsplit("/", 1)[-1]
+                label = _disk_label(dev) or fstype
+            else:
+                dev, label = "", (source or fstype)
+            return {"dev": dev, "mount": target, "fs": fstype,
+                    "label": label, "path": real}
+    return {"dev": "", "mount": "", "fs": "?", "label": "", "path": real}
+
+
 def run_ctl(*args):
     p = subprocess.run([CTL, *args], capture_output=True, text=True, timeout=15)
     return p.returncode, (p.stdout + p.stderr).strip()
@@ -1057,6 +1139,7 @@ def build_state():
     models = []
     for m in discover_models():
         st = dict(m)
+        st["storage"] = storage_info(m["dir"])
         st["ready"] = model_ready(m)
         st["running"] = (m["id"] == act)
         st["is_boot"] = (m["id"] == boot)
@@ -1190,6 +1273,7 @@ HTML = r"""<!doctype html>
   .chips { display:flex; flex-wrap:wrap; gap:5px; margin-bottom:10px; }
   .chip { font-size:10px; padding:2px 8px; border-radius:99px; border:1px solid var(--border);
           color:#b9c4d1; background:var(--panel2); }
+  .chip.disk { border-color:var(--accent-dim); color:#9fb3c8; cursor:help; }
   .pill { font-size:10px; font-weight:700; letter-spacing:.8px; padding:4px 10px; border-radius:99px;
           text-transform:uppercase; white-space:nowrap; }
   .p-on { background:var(--accent-dim); color:#6ee7b7; border:1px solid #2b5c40; }
@@ -1400,7 +1484,7 @@ function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 // superior + pestaña «Vistas» con galería). La preferencia se guarda en el
 // servidor (cmd=set_view → STATE_DIR/ui_view) y llega en S.view.
 const VIEWS = [
-  {id:"cards",   name:"Tarjetas",           short:"Tarjetas",  desc:"La vista de siempre: tarjetas completas con descripción, chips y tiempos de carga. Cómoda con pocos modelos."},
+  {id:"cards",   name:"Tarjetas",           short:"Tarjetas",  desc:"La vista de siempre: tarjetas completas con descripción, chips, tiempos de carga y unidad de almacenamiento. Cómoda con pocos modelos."},
   {id:"grouped", name:"Agrupada por motor", short:"Por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg, ds41). Ordena la pantalla cuando se acumulan modelos."},
   {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
   {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
@@ -1422,6 +1506,9 @@ function cardHTML(m){
   const {badge, stt} = stateOf(m);
   const chips = [...m.chips];
   if (m.model_name) chips.unshift(m.model_name);
+  // unidad de almacenamiento donde vive el modelo (tooltip con la ruta real)
+  const disk = (m.storage && (m.storage.dev || m.storage.label)) ?
+    `<span class="chip disk" title="${esc(m.storage.path)} \u00b7 montado en ${esc(m.storage.mount)} (${esc(m.storage.fs)})">\ud83d\udcbe ${esc(m.storage.dev || m.storage.fs)} \u00b7 ${esc(m.storage.label)}</span>` : "";
   const dl = (!m.ready && m.progress_gb > 0 && m.size_gb) ?
     `<div class="dl">descargando ${m.progress_gb} / ${m.size_gb} GB<div class="dlbar"><i style="width:${(m.progress_gb/m.size_gb*100).toFixed(1)}%"></i></div></div>` : "";
   const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` :
@@ -1439,7 +1526,7 @@ function cardHTML(m){
   }
   return `<div class="card ${stt}"><div class="card-top"><div><div class="name">${esc(m.name)}</div>
     <div class="quant">${esc(m.quant)}</div></div>${badge}</div>
-    <div class="desc">${esc(m.desc)}</div><div class="chips">${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
+    <div class="desc">${esc(m.desc)}</div><div class="chips">${disk}${chips.map(c=>`<span class="chip">${esc(c)}</span>`).join("")}</div>
     ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
 }
 
