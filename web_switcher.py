@@ -1139,7 +1139,10 @@ def build_state():
     models = []
     for m in discover_models():
         st = dict(m)
-        st["storage"] = storage_info(m["dir"])
+        # unidad de los PESOS: <dir>/models si existe (ds41-ablit lo symlinke-a
+        # a /mnt/sda); si no, el directorio del modelo.
+        wdir = Path(m["dir"]) / "models"
+        st["storage"] = storage_info(str(wdir) if wdir.exists() else m["dir"])
         st["ready"] = model_ready(m)
         st["running"] = (m["id"] == act)
         st["is_boot"] = (m["id"] == boot)
