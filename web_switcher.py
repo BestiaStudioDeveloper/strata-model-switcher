@@ -54,7 +54,7 @@ DEFAULT_BOOT = os.environ.get("BOOT_MODEL", "edge0")
 # Vista de la UI que el usuario elige en la web (menú «Vista» de la barra
 # superior). Se guarda en STATE_DIR/ui_view; ausente o desconocida → tarjetas.
 VIEW_FILE = STATE_DIR / "ui_view"
-UI_VIEWS = ("cards", "grouped", "table", "mini")
+UI_VIEWS = ("cards", "grouped", "storage", "table", "mini")
 DEFAULT_VIEW = "cards"
 
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
@@ -1364,6 +1364,7 @@ HTML = r"""<!doctype html>
   .mtable .tquant { font-size:11px; color:var(--muted); }
   .tchip { font-size:10px; padding:1px 7px; border-radius:99px; border:1px solid var(--border);
            color:#b9c4d1; background:var(--panel2); margin-right:4px; white-space:nowrap; }
+  .tchip.disk { border-color:var(--accent-dim); color:#9fb3c8; cursor:help; }
   .mtable .tact { display:flex; gap:6px; justify-content:flex-end; }
   .mtable .tact button { font-size:11px; padding:4px 10px; }
   /* Vista «Mini» */
@@ -1489,6 +1490,7 @@ function pill(s){ return `<span class="pill ${s.c}">${s.t}</span>`; }
 const VIEWS = [
   {id:"cards",   name:"Tarjetas",           short:"Tarjetas",  desc:"La vista de siempre: tarjetas completas con descripción, chips, tiempos de carga y unidad de almacenamiento. Cómoda con pocos modelos."},
   {id:"grouped", name:"Agrupada por motor", short:"Por motor", desc:"Las mismas tarjetas separadas en secciones plegables por motor (strata, ink2, m5n, mg, ds41). Ordena la pantalla cuando se acumulan modelos."},
+  {id:"storage", name:"Agrupada por almacenamiento", short:"Por disco", desc:"Las mismas tarjetas separadas en secciones plegables por la unidad donde viven los pesos (NVMe, HDD, red). Ideal con modelos repartidos entre discos."},
   {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
   {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
 ];
@@ -1545,15 +1547,43 @@ function groupedHTML(){
   }).join("");
 }
 
+function storageKey(m){
+  const st = m.storage || {};
+  return (st.dev || st.fs || "?") + "@" + (st.mount || "?");
+}
+function storageRank(k){
+  const dev = k.split("@")[0];
+  if (dev.startsWith("nvme")) return 0;
+  if (/^sd[a-z]/.test(dev)) return 1;
+  if (dev.startsWith("cifs") || dev.startsWith("nfs")) return 2;
+  return 3;
+}
+function storageGroupedHTML(){
+  const by = {};
+  for (const m of S.models) { const k = storageKey(m); (by[k] = by[k] || []).push(m); }
+  const stOf = k => { const m = S.models.find(x => storageKey(x) === k); return (m && m.storage) || {}; };
+  const keys = Object.keys(by).sort((a,b) => storageRank(a) - storageRank(b) || a.localeCompare(b));
+  return keys.map(k => {
+    const off = collapsedEngines.has(k);
+    const st = stOf(k);
+    const head = "\ud83d\udcbe " + esc(st.label || st.fs || "?") +
+      (st.mount ? " \u00b7 " + esc(st.mount) : "") + (st.dev ? " (" + esc(st.dev) + ")" : "");
+    return `<div class="gsec"><div class="ghead" data-gsec="${esc(k)}">${off?"&#9656;":"&#9662;"} ${head} <span class="cnt">(${by[k].length})</span></div>` +
+      (off ? "" : `<div class="grid">${by[k].map(cardHTML).join("")}</div>`) + `</div>`;
+  }).join("");
+}
+
 function tableHTML(){
   const rows = S.models.map(m => {
     const {badge, stt} = stateOf(m);
     const chips = (m.chips||[]).slice(0,2).map(c=>`<span class="tchip">${esc(c)}</span>`).join("");
+    const dchip = (m.storage && (m.storage.dev || m.storage.label)) ?
+      `<span class="tchip disk" title="${esc(m.storage.path)}">\ud83d\udcbe ${esc(m.storage.dev || m.storage.fs)}</span>` : "";
     const go = m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>` : `<button class="btn-go" disabled>Sin perfil</button>`;
     const stop = m.running ? `<button class="btn-stop">Detener</button>` : "";
     const boot = m.ready ? `<button class="btn-boot ${m.is_boot?"on":""}" data-boot="${esc(m.id)}" title="modelo de arranque">${m.is_boot?"\u2605":"\u2606"}</button>` : "";
     return `<tr class="${stt}"><td><div class="tname">${esc(m.name)}</div><div class="tquant">${esc(m.quant)}</div></td>` +
-      `<td><span class="chip">${esc(m.engine||"?")}</span></td><td>${badge}</td><td>${chips}</td>` +
+      `<td><span class="chip">${esc(m.engine||"?")}</span></td><td>${badge}</td><td>${dchip}${chips}</td>` +
       `<td style="text-align:right;color:var(--muted);white-space:nowrap">${m.size_gb?esc(m.size_gb)+" GB":"—"}</td>` +
       `<td><div class="tact">${go}${stop}${boot}</div></td></tr>`;
   }).join("");
@@ -1567,7 +1597,7 @@ function miniHTML(){
       : m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>`
       : `<button class="btn-go" disabled>Sin perfil</button>`;
     return `<div class="minirow ${stt}"><span class="pv-dot" style="background:${dotc}"></span>` +
-      `<span class="mname">${esc(m.name)}</span><span class="meng">${esc(m.engine||"")} · ${esc(m.quant||"")}</span>` +
+      `<span class="mname">${esc(m.name)}</span><span class="meng">${esc(m.engine||"")} · ${esc(m.quant||"")}${m.storage && m.storage.dev ? ` \u00b7 \ud83d\udcbe ${esc(m.storage.dev)}` : ""}</span>` +
       `<span class="mact">${act}</span></div>`;
   }).join("") + `</div>`;
 }
@@ -1578,6 +1608,7 @@ function renderModels(){
   if (v === "table")       { box.className = ""; box.innerHTML = tableHTML(); }
   else if (v === "mini")   { box.className = ""; box.innerHTML = miniHTML(); }
   else if (v === "grouped"){ box.className = ""; box.innerHTML = groupedHTML(); }
+  else if (v === "storage"){ box.className = ""; box.innerHTML = storageGroupedHTML(); }
   else                     { box.className = "grid"; box.innerHTML = S.models.map(cardHTML).join(""); }
 }
 
@@ -1601,6 +1632,14 @@ function renderVistas(){
       `<div class="pv-grid2">${byEng("strata").slice(0,2).map(pvCard).join("")}</div>` +
       `<div class="pv-gh">${esc(ENGINE_LABELS.ink2)} (${byEng("ink2").length})</div>` +
       (byEng("ink2")[0] ? pvCard(byEng("ink2")[0]) : ""),
+    storage: (() => {
+      const by = {}; for (const m of ms) { const k = storageKey(m); (by[k] = by[k] || []).push(m); }
+      return Object.keys(by).sort((a,b)=>storageRank(a)-storageRank(b)).slice(0,2).map(k => {
+        const st = (by[k][0] || {}).storage || {};
+        return `<div class="pv-gh">\ud83d\udcbe ${esc(st.label || k)} (${by[k].length})</div>` +
+          `<div class="pv-grid2">${by[k].slice(0,2).map(pvCard).join("")}</div>`;
+      }).join("");
+    })(),
     table: ms.slice(0,5).map(m=>row(m,true)).join(""),
     mini: ms.slice(0,5).map(m=>row(m,false)).join(""),
   };

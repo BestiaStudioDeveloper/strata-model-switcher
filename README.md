@@ -181,7 +181,7 @@ Ejemplos en `templates/`: `model.strata.json` y `model.ink2.json`.
 ## Vistas (elige cómo mostrar los modelos)
 
 Con nueve o más modelos las tarjetas se acumulan en la pantalla. La UI trae
-**cuatro presentaciones** de los mismos datos y se elige desde el **selector de
+**cinco presentaciones** de los mismos datos y se elige desde el **selector de
 vista** de la línea superior o desde la pestaña **«Vistas»**: una galería con
 una previsualización en vivo de cada una y su botón *Usar esta vista*.
 
@@ -193,8 +193,9 @@ una previsualización en vivo de cada una y su botón *Usar esta vista*.
 |---|---|---|
 | **Tarjetas** (por defecto) | `cards` | La vista clásica: descripción, chips y tiempos de carga por modelo. |
 | **Agrupada por motor** | `grouped` | Las tarjetas partidas en secciones **plegables** por motor (strata, ink2, m5n, mg); clic en la cabecera para plegar/desplegar. |
-| **Tabla compacta** | `table` | Una fila por modelo (nombre, motor, estado, chips, tamaño y acciones): muchísimos modelos sin apenas scroll. |
-| **Mini** | `mini` | Nombre, estado y botón por línea: lo mínimo para cambiar de modelo en segundos. |
+| **Agrupada por almacenamiento** | `storage` | Las tarjetas partidas en secciones **plegables** por la unidad donde viven los pesos (NVMe primero, luego HDD y red); cada tarjeta lleva su chip 💾 con disco, montaje y modelo. |
+| **Tabla compacta** | `table` | Una fila por modelo (nombre, motor, estado, chips, unidad 💾, tamaño y acciones): muchísimos modelos sin apenas scroll. |
+| **Mini** | `mini` | Nombre, estado, unidad 💾 y botón por línea: lo mínimo para cambiar de modelo en segundos. |
 
 La vista elegida se **guarda en el servidor** — `$MODELCTL_STATE_DIR/ui_view`
 (una sola línea con el `id`) —, así que es la misma en todos los navegadores y
