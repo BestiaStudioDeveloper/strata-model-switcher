@@ -40,6 +40,10 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   (ver [Ventiladores BMC](#ventiladores-bmc)).
 - **Tiempos de carga por modelo**: duración medida de la última carga, ETA de
   la carga en curso y estimación al activar (ver [Tiempos de carga](#tiempos-de-carga)).
+- **Motores alternativos por tarjeta**: `qwen4-404` (404 Engine, el Q4E con la
+  escritura reescrita para la P100) y `qwen4-mag` (Magnitude 0.3.59, servicio
+  persistente en `:10100` — su tarjeta usa `health_url` en `model.json` para
+  consultar su propia API en vez del `/health` del strata server).
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
 - **Backups del stack desde la web**: crear y restaurar puntos de rollback
   (engine con compilaciones, strata, venvs, perfiles) con retención automática

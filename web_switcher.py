@@ -100,6 +100,7 @@ def discover_models():
             "dir": str(d),
             "size_gb": float(meta.get("size_gb", 0.0)),
             "ready_paths": meta.get("ready_paths"),
+            "health_url": meta.get("health_url", ""),
         }
         # Datos reales del perfil del motor (model_name, contexto) si existe.
         prof = d / "profile.json"
@@ -212,12 +213,17 @@ def active_id():
     return ""
 
 
-def engine_health():
-    """GET /health del API: {ok, loaded, model} con tolerancia a variantes."""
-    url = f"http://{ENGINE_HOST}:{ENGINE_PORT}/health"
+def engine_health(health_url=""):
+    """GET /health del API: {ok, loaded, model} con tolerancia a variantes.
+    health_url: endpoint propio del modelo activo (p.ej. /inference/v1/models de
+    Magnitude, que devuelve {data:[{id}]} en vez de {loaded, model})."""
+    url = health_url or f"http://{ENGINE_HOST}:{ENGINE_PORT}/health"
     try:
         with urllib.request.urlopen(url, timeout=2.5) as r:
             body = json.loads(r.read().decode("utf-8", errors="replace"))
+        data = body.get("data")
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return {"ok": True, "loaded": True, "model": data[0].get("id")}
         loaded = body.get("loaded", None)
         model = body.get("model") or body.get("model_name")
         return {"ok": True, "loaded": loaded, "model": model}
@@ -1133,7 +1139,12 @@ def delete_backup(name):
 
 def build_state():
     act = active_id()
-    health = engine_health()
+    _hurl = ""
+    for _m in discover_models():
+        if _m["id"] == act:
+            _hurl = _m.get("health_url") or ""
+            break
+    health = engine_health(_hurl)
     load_times = track_loading(act, health)
     boot = read_boot_model()
     models = []
@@ -1494,8 +1505,8 @@ const VIEWS = [
   {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
   {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
 ];
-const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer", ds41:"DeepSeek V4.1"};
-const ENGINE_ORDER = ["strata","ink2","m5n","mg"];
+const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer", ds41:"DeepSeek V4.1", e404:"404 Engine", mag:"Magnitude"};
+const ENGINE_ORDER = ["strata","ink2","m5n","mg","e404","mag"];
 const collapsedEngines = new Set();
 let curTab = "modelos";
 

@@ -70,6 +70,37 @@ start_cmd() {
         --model "$dir/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00007.gguf" \
         --alias deepseek-v41 --host "$HOST" --port "$PORT" -c "${DS41_CTX:-64k}"
       ;;
+    qwen4-404)
+      # 404 Engine: Q4E de Scream con la escritura reescrita para la P100. Mismo
+      # fichero de modelo que qwen4-ablit; sirve con el strata server del checkout
+      # del modelo y profile-404.json (exe/cwd/vocab apuntan al repo 404-engine).
+      exec bash /home/david/ai/engine/404-engine/run.sh /home/david/ai/models/qwen4-ablit \
+        --config /home/david/ai/models/qwen4-ablit/profile-404.json \
+        --host "$HOST" --port "$PORT"
+      ;;
+    qwen4-mag)
+      # Magnitude: servicio persistente en :10100 (Vulkan en las P100; su backend
+      # CUDA exige sm_80+). Arranca el servicio si falta (setsid: sobrevive al stop
+      # de esta tarjeta), carga el modelo y mantiene el subshell vivo mientras
+      # esté activo (así modelctl status/stop funcionan como con los demás).
+      MAG=/home/david/.magnitude/bin/magnitude
+      MID="hf:SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+      if ! curl -sf "http://127.0.0.1:10100/inference/v1/models" >/dev/null 2>&1; then
+        setsid "$MAG" serve >> "$STATE_DIR/mag-serve.log" 2>&1 < /dev/null &
+      fi
+      for _ in $(seq 1 60); do
+        curl -sf "http://127.0.0.1:10100/inference/v1/models" >/dev/null 2>&1 && break
+        sleep 5
+      done
+      "$MAG" models load "$MID" || exit 1
+      for _ in $(seq 1 120); do
+        s=$("$MAG" status 2>/dev/null | awk '/Active model/{print}')
+        case "$s" in *Loading*|*None*) sleep 10 ;; *) break ;; esac
+      done
+      while "$MAG" status 2>/dev/null | awk '/Active model/{print}' | grep -q "abliterated UD"; do
+        sleep 30
+      done
+      ;;
     *)
       exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
       ;;
@@ -87,6 +118,9 @@ stop_current() {
         sleep 0.5
       done
       kill -9 -- -"$old_pid" 2>/dev/null || kill -9 "$old_pid" 2>/dev/null || true
+    fi
+    if [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "qwen4-mag" ]; then
+      /home/david/.magnitude/bin/magnitude models stop >/dev/null 2>&1 || true
     fi
     rm -f "$PID_FILE" "$ACTIVE_FILE"
   fi
