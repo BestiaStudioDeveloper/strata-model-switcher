@@ -56,6 +56,7 @@ DEFAULT_BOOT = os.environ.get("BOOT_MODEL", "edge0")
 VIEW_FILE = STATE_DIR / "ui_view"
 UI_VIEWS = ("cards", "grouped", "storage", "table", "mini")
 DEFAULT_VIEW = "cards"
+ENGINES_FILE = STATE_DIR / "ui_engines"
 
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
@@ -552,6 +553,27 @@ def write_ui_view(view):
         return False
 
 
+def read_ui_engines():
+    """Motores que se muestran en la UI; [] = todos (patrón de ui_view)."""
+    try:
+        raw = ENGINES_FILE.read_text(encoding="utf-8").strip()
+        return [e.strip() for e in raw.replace("\n", ",").split(",") if e.strip()]
+    except Exception:
+        return []
+
+
+def write_ui_engines(engines):
+    """Guarda qué motores se muestran en la UI. [] = todos."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ENGINES_FILE.with_suffix(".tmp")
+        tmp.write_text(",".join(engines) + "\n", encoding="utf-8")
+        tmp.replace(ENGINES_FILE)
+        return True
+    except Exception:
+        return False
+
+
 # --- Control de ventiladores por BMC (Supermicro X9SRE, IPMI OEM) -----------
 # La BMC solo admite 3 modos globales de ventilador — NO hay duty PWM por
 # ventilador ni por zona (verificado en banco 2026-12-22 con fw 3.50: 0x70 0x66
@@ -832,6 +854,15 @@ def fan_set_action(data):
             s["target"] = legacy[m]
     if en in ("0", "1"):
         cfg["enabled"] = (en == "1")
+    ns = (data.get("fan_night_start") or [""])[0]
+    ne = (data.get("fan_night_end") or [""])[0]
+    nc = (data.get("fan_night_cap") or [""])[0]
+    if ns or ne or nc:
+        night = dict(cfg.get("night") or {})
+        if ns: night["start"] = ns
+        if ne: night["end"] = ne
+        if nc in ("optimal", "standard", "full"): night["cap"] = nc
+        cfg["night"] = night
     if not _fan_cfg_write(cfg):
         return False, "no se pudo guardar la config de ventiladores"
     with _FANLOCK:
@@ -1181,6 +1212,7 @@ def build_state():
         "active": act,
         "boot_model": boot,
         "view": read_ui_view(),
+        "engines": read_ui_engines(),
         "status_line": run_ctl("status")[1],
         "engine": health,
         "mem": mem_info(),
@@ -1353,6 +1385,12 @@ HTML = r"""<!doctype html>
          border-radius:0; padding:8px 14px; font-size:14px; font-weight:600; }
   .tab:hover { color:var(--text); }
   .tab.on { color:var(--accent); border-bottom-color:var(--accent); }
+  .setgrid { display:grid; gap:14px; }
+  .setsec { background:var(--panel2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; }
+  .sethead { font-size:12px; letter-spacing:.08em; color:var(--accent); font-weight:700; margin-bottom:8px; }
+  .sethint { font-size:11px; color:var(--muted); margin-top:6px; }
+  .engbox { display:flex; flex-wrap:wrap; gap:8px 14px; margin-top:6px; }
+  .engbox label { font-size:12px; display:flex; gap:5px; align-items:center; cursor:pointer; }
   .viewsel { font:inherit; font-size:12px; background:var(--panel2); color:var(--text);
              border:1px solid var(--border); border-radius:7px; padding:4px 6px; }
   /* Vista «Agrupada por motor» */
@@ -1427,17 +1465,10 @@ HTML = r"""<!doctype html>
   <div class="tabs" id="tabs">
     <button class="tab on" data-tab="modelos">Modelos</button>
     <button class="tab" data-tab="vistas">Vistas</button>
+    <button class="tab" data-tab="ajustes">Ajustes</button>
   </div>
   <div id="tab-modelos">
   <div class="grid" id="grid"></div>
-  <div class="logwrap" style="margin-top:16px">
-    <div class="loghead"><span class="k">Backups — <span id="bkdir">—</span> · conservando <span id="bkkeep">—</span></span>
-      <button class="btn-boot" id="bknew">＋ Crear backup</button>
-    </div>
-    <div id="bkjob" style="display:none"></div>
-    <div id="bkerr" style="display:none"></div>
-    <div id="bklist"></div>
-  </div>
   <div class="logwrap">
     <div class="loghead"><span class="k">Log — <span id="logname">—</span></span>
       <label style="font-size:12px;color:var(--muted)"><input type="checkbox" id="autoscroll" checked> auto-scroll</label>
@@ -1449,8 +1480,54 @@ HTML = r"""<!doctype html>
     <p style="font-size:13px;color:var(--muted);margin:2px 0 16px">
       Todas las formas de mostrar los modelos de la pantalla principal: los mismos
       datos, cuatro presentaciones. La vista elegida se guarda en el servidor y se
-      usa en la pestaña «Modelos» (también cambia desde el menú «Vista» de arriba).</p>
+      usa en la pestaña «Modelos» (también cambia desde la pestaña «Ajustes»).</p>
     <div class="vgallery" id="vgallery"></div>
+  </div>
+  <div id="tab-ajustes" style="display:none">
+    <div class="setgrid">
+      <div class="setsec">
+        <div class="sethead">Apariencia</div>
+        <div class="srow"><span class="k">VISTA</span> <select id="viewsel2" class="viewsel"></select></div>
+        <div class="srow"><span class="k">MOTORES VISIBLES</span></div>
+        <div id="engchkbox" class="engbox"></div>
+        <div class="sethint">Qué motores se muestran en todas las vistas. Si se desmarcan todos, se muestran todos de nuevo.</div>
+      </div>
+      <div class="setsec">
+        <div class="sethead">Arranque</div>
+        <div class="srow"><span class="k">MODELO DE ARRANQUE</span> <select id="bootsel" class="viewsel"></select></div>
+        <div class="sethint">El modelo que se carga solo al arrancar el servidor (lo mismo que ★ en cada tarjeta).</div>
+      </div>
+      <div class="setsec">
+        <div class="sethead">Ventiladores BMC</div>
+        <div class="srow"><span class="k">MAESTRO</span>
+          <select id="fanmaster" class="viewsel"><option value="1">Activos</option><option value="0">Detenidos</option></select>
+          <span class="k">MODO</span>
+          <select id="fanmode" class="viewsel">
+            <option value="auto">Auto</option><option value="standard">Standard</option>
+            <option value="optimal">Optimal</option><option value="full">Full</option>
+          </select>
+        </div>
+        <div id="fanrows"></div>
+        <div class="srow" style="margin-top:8px"><span class="k">NOCHE</span>
+          <input id="nightstart" class="viewsel nightf" size="5" title="hora de inicio (HH:MM)">
+          <span>–</span>
+          <input id="nightend" class="viewsel nightf" size="5" title="hora de fin (HH:MM)">
+          <select id="nightcap" class="viewsel nightf" title="tope del modo durante la ventana nocturna">
+            <option value="optimal">tope Optimal</option><option value="standard">tope Standard</option><option value="full">tope Full</option>
+          </select>
+        </div>
+        <div class="sethint">El modo BMC satisface al ventilador más exigente; de noche el modo se topea para bajar el ruido.</div>
+      </div>
+      <div class="setsec">
+        <div class="sethead">Backups</div>
+        <div class="loghead" style="border:none;background:none;padding:0"><span class="k">Backups — <span id="bkdir">—</span> · conservando <span id="bkkeep">—</span></span>
+          <button class="btn-boot" id="bknew">＋ Crear backup</button>
+        </div>
+        <div id="bkjob" style="display:none"></div>
+        <div id="bkerr" style="display:none"></div>
+        <div id="bklist"></div>
+      </div>
+    </div>
   </div>
   <footer>modelctl.sh · API del modelo en :8080 · actualización cada 5 s
     <div class="sig">Hecho por <a href="https://github.com/BestiaStudioDeveloper" target="_blank" rel="noopener" title="GitHub de BestiaStudioDeveloper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>BestiaStudioDeveloper</a></div>
@@ -1546,9 +1623,16 @@ function cardHTML(m){
     ${loadinfo}${dl}<div class="card-actions">${go}${stop}${bootbtn}</div></div>`;
 }
 
+function visModels(){
+  const es = S.engines;
+  if (!es || !es.length) return S.models;
+  const set = new Set(es);
+  return S.models.filter(m => set.has(m.engine || "?"));
+}
+
 function groupedHTML(){
   const by = {};
-  for (const m of S.models) { const k = m.engine || "?"; (by[k] = by[k] || []).push(m); }
+  for (const m of visModels()) { const k = m.engine || "?"; (by[k] = by[k] || []).push(m); }
   const keys = ENGINE_ORDER.filter(k=>by[k])
     .concat(Object.keys(by).filter(k=>!ENGINE_ORDER.includes(k)).sort());
   return keys.map(k => {
@@ -1571,7 +1655,7 @@ function storageRank(k){
 }
 function storageGroupedHTML(){
   const by = {};
-  for (const m of S.models) { const k = storageKey(m); (by[k] = by[k] || []).push(m); }
+  for (const m of visModels()) { const k = storageKey(m); (by[k] = by[k] || []).push(m); }
   const stOf = k => { const m = S.models.find(x => storageKey(x) === k); return (m && m.storage) || {}; };
   const keys = Object.keys(by).sort((a,b) => storageRank(a) - storageRank(b) || a.localeCompare(b));
   return keys.map(k => {
@@ -1585,7 +1669,7 @@ function storageGroupedHTML(){
 }
 
 function tableHTML(){
-  const rows = S.models.map(m => {
+  const rows = visModels().map(m => {
     const {badge, stt} = stateOf(m);
     const chips = (m.chips||[]).slice(0,2).map(c=>`<span class="tchip">${esc(c)}</span>`).join("");
     const dchip = (m.storage && (m.storage.dev || m.storage.label)) ?
@@ -1602,7 +1686,7 @@ function tableHTML(){
 }
 
 function miniHTML(){
-  return `<div class="miniwrap">` + S.models.map(m => {
+  return `<div class="miniwrap">` + visModels().map(m => {
     const {stt, dotc} = stateOf(m);
     const act = stt==="running" ? `<button class="btn-stop">Detener</button>`
       : m.ready ? `<button class="btn-go" data-model="${esc(m.id)}">Activar</button>`
@@ -1620,7 +1704,7 @@ function renderModels(){
   else if (v === "mini")   { box.className = ""; box.innerHTML = miniHTML(); }
   else if (v === "grouped"){ box.className = ""; box.innerHTML = groupedHTML(); }
   else if (v === "storage"){ box.className = ""; box.innerHTML = storageGroupedHTML(); }
-  else                     { box.className = "grid"; box.innerHTML = S.models.map(cardHTML).join(""); }
+  else                     { box.className = "grid"; box.innerHTML = visModels().map(cardHTML).join(""); }
 }
 
 // Pestaña «Vistas»: galería con una previsualización en vivo de cada vista.
@@ -1672,9 +1756,58 @@ function showTab(t){
   curTab = t;
   $("tab-modelos").style.display = t==="modelos" ? "" : "none";
   $("tab-vistas").style.display = t==="vistas" ? "" : "none";
+  $("tab-ajustes").style.display = t==="ajustes" ? "" : "none";
   for (const b of document.querySelectorAll("#tabs .tab"))
     b.classList.toggle("on", b.dataset.tab === t);
   if (t === "vistas") renderVistas();
+  if (t === "ajustes") renderAjustes();
+}
+
+// Pestaña Ajustes: apariencia (vista + motores visibles), arranque y
+// ventiladores BMC. Las filas de ventilador dependen del estado vivo (S.fans)
+// y la lista de motores de los modelos, así que se pintan aquí, no en el HTML.
+function renderAjustes(){
+  const v = S.view || "cards";
+  $("viewsel2").innerHTML = VIEWS.map(x =>
+    `<option value="${x.id}"${x.id === v ? " selected" : ""}>${esc(x.name)}</option>`).join("");
+  // Motores visibles (orden de ENGINE_ORDER; sin selección = todos)
+  const engs = [];
+  for (const m of S.models) { const e = m.engine || "?"; if (!engs.includes(e)) engs.push(e); }
+  engs.sort((a, b) => {
+    const ia = ENGINE_ORDER.indexOf(a), ib = ENGINE_ORDER.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  const vis = new Set((S.engines && S.engines.length) ? S.engines : engs);
+  $("engchkbox").innerHTML = engs.map(e =>
+    `<label><input type="checkbox" class="engchk" value="${esc(e)}"${vis.has(e) ? " checked" : ""}> ${esc(ENGINE_LABELS[e] || e)}</label>`).join("");
+  // Modelo de arranque
+  const ready = S.models.filter(m => m.ready);
+  $("bootsel").innerHTML = ready.map(m =>
+    `<option value="${esc(m.id)}"${m.id === S.boot_model ? " selected" : ""}>${esc(m.name || m.id)}</option>`).join("");
+  // Ventiladores BMC: maestro, modo legado y ventana nocturna
+  const F = S.fans || {};
+  $("fanmaster").value = String(F.cfg && F.cfg.enabled === false ? "0" : "1");
+  const mn = (F.mode_name || "").toLowerCase();
+  $("fanmode").value = mn.includes("optimal") ? "optimal"
+    : mn.includes("standard") ? "standard" : mn.includes("full") ? "full" : "auto";
+  const nt = F.night || {};
+  $("nightstart").value = nt.start || "22:00";
+  $("nightend").value = nt.end || "08:00";
+  $("nightcap").value = ["optimal", "standard", "full"].includes(nt.cap) ? nt.cap : "standard";
+  // Filas por slot conectado (mismo markup que tenía la tarjeta del topbar)
+  const conns = (F.zones || []).map(z => z.name);
+  const zoneRpm = c => { const z = (F.zones || []).find(x => x.name === c); return z ? z.rpm : null; };
+  const TGT = [["auto", "Auto (GPU)"], ["autocpu", "Auto (CPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
+  const live = (F.slots || []).map((s, i) => ({ s, i })).filter(x => zoneRpm(x.s.connector) != null);
+  $("fanrows").innerHTML = live.map(({ s, i }) => {
+    const tg = String(s.target ?? "auto");
+    const r = zoneRpm(s.connector);
+    return `<div class="srow" style="margin-top:6px">
+      <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
+      <span class="vrpm" title="RPM de ${s.connector}">${r != null ? r + " RPM" : "—"}</span>
+      <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([vv, l]) => `<option value="${vv}"${tg === vv ? " selected" : ""}>${l}</option>`).join("")}</select>
+    </div>`;
+  }).join("") || `<div class="sethint">sin ventiladores conectados</div>`;
 }
 
 function render(){
@@ -1683,9 +1816,7 @@ function render(){
   $("hostline").innerHTML =
     `${S.load ?? "?"} load · ${S.uptime_h ?? "?"} h uptime`
     + ` · <span class="k">MODELO</span> ${esc(S.active || S.boot_model || "\u2014")}`
-    + ` · <span class="k">API</span> :8080`
-    + ` <select id="viewsel" class="viewsel" title="vista de la UI (cómo se muestran los modelos)">`
-    + `${VIEWS.map(v=>`<option value="${v.id}"${v.id===(S.view||"cards")?" selected":""}>${esc(v.short)}</option>`).join("")}</select>`;
+    + ` · <span class="k">API</span> :8080`;
 
   const mem = S.mem || {};
   const cpu = S.cpu || {};
@@ -1712,32 +1843,18 @@ function render(){
   top += `<div class="srow" title="Interfaz ${esc(N.iface || "—")}${N.operstate && N.operstate !== "up" ? " · " + N.operstate : ""} · bajada = RX, subida = TX (MB/s), ventana ~5 s.">
     <span class="k">RED</span> <span>${nspd || "—"}</span> ↓ <span class="vnet">${nrate(N.rx_mbs)} MB/s</span> ↑ <span class="vnet">${nrate(N.tx_mbs)} MB/s</span></div>`;
   top += `</div>`;
-  // Tarjeta de ventiladores BMC (X9SRE): una fila por ventilador (slot) —
-  // desplegable de conector de placa + RPM en vivo + objetivo (Auto = curva
-  // por temp de GPU, o % fijo; el modo BMC satisface al mas exigente).
+  // Resumen compacto de ventiladores: modo efectivo + RPM en vivo. El control
+  // (maestro, modo, slots, nocturno) vive en la pestaña Ajustes; click para ir.
   const F = S.fans || {};
-  const conns = (F.zones || []).map(z => z.name);
-  const zoneRpm = c => { const z = (F.zones || []).find(x => x.name === c); return z ? z.rpm : null; };
-  const rpmOf = c => { const r = zoneRpm(c); return r != null ? r + " RPM" : "—"; };
-  const TGT = [["auto", "Auto (GPU)"], ["autocpu", "Auto (CPU)"], ["30", "30%"], ["50", "50%"], ["75", "75%"], ["100", "100%"]];
-  // Solo ventiladores CONECTADOS (zona con lectura de RPM): oculta conectores
-  // vacíos como FAN A. El índice i se conserva para set_fan_slot.
-  const live = (F.slots || []).map((s, i) => ({ s, i })).filter(x => zoneRpm(x.s.connector) != null);
-  const srows = live.map(({ s, i }) => {
-    const tg = String(s.target ?? "auto");
-    return `<div class="srow">
-      <select class="viewsel fanslot" data-i="${i}" data-f="connector" title="conector de placa que sigue esta línea">${(conns.length ? conns : ["FAN 1", "FAN 2", "FAN 3", "FAN 4", "FAN A"]).map(c => `<option${c === s.connector ? " selected" : ""}>${c}</option>`).join("")}</select>
-      <span class="vrpm" title="RPM de ${s.connector}">${rpmOf(s.connector)}</span>
-      <select class="viewsel fanslot" data-i="${i}" data-f="target" title="objetivo: Auto = curva por temp de GPU; Auto (CPU) = curva por temp de CPU; el fijo fija el modo BMC más próximo (30%→Optimal, 50/75%→Standard, 100%→Full)">${TGT.map(([v, l]) => `<option value="${v}"${tg === v ? " selected" : ""}>${l}</option>`).join("")}</select>
-    </div>`;
-  }).join("");
-  top += `<div class="stat stat2" title="Ventiladores BMC (X9SRE): una línea por ventilador conectado. El modo BMC satisface al ventilador más exigente: máximo de lo que pide cada fila (curva de temp de GPU, de CPU, o % fijo). De noche (night) el modo se topea para bajar el ruido.">
-    ${srows || `<div class="srow"><span class="k">sin ventiladores conectados</span></div>`}
+  const rpmSum = (F.zones || []).map(z => `${z.name}: ${z.rpm != null ? z.rpm : "—"}`).join(" · ");
+  top += `<div class="stat stat2" id="fansum" title="Click: control de ventiladores en Ajustes" style="cursor:pointer">
+    <div class="srow"><span class="k">VENTILADORES</span> <span>${esc(F.mode_name || "—")}</span> · <span class="vrpm">${rpmSum || "—"}</span></div>
   </div>`;
   $("topbar").innerHTML = top;
 
   renderModels();
   if (curTab === "vistas") renderVistas();
+  if (curTab === "ajustes") renderAjustes();
 
   renderBackups();
   $("logname").textContent = S.active || "—";
@@ -1859,9 +1976,31 @@ $("topbar").addEventListener("change", (ev) => {
                                : {cmd: "set_fan_slot", index: i, target: ev.target.value});
   }
 });
-// El selector de vista vive ahora en la línea superior (#hostline), fuera del topbar.
+// El selector de vista vive en la pestaña Ajustes (#viewsel2).
 $("hostline").addEventListener("change", (ev) => {
   if (ev.target.id === "viewsel") setView(ev.target.value);
+});
+$("topbar").addEventListener("click", (ev) => {
+  if (ev.target.closest("#fansum")) showTab("ajustes");
+});
+// Pestaña Ajustes: vista, motores visibles, arranque, ventiladores y nocturno.
+$("tab-ajustes").addEventListener("change", (ev) => {
+  const t = ev.target;
+  if (t.id === "viewsel2") setView(t.value);
+  else if (t.id === "bootsel") doAction({cmd:"set_boot", model:t.value});
+  else if (t.id === "fanmaster") doAction({cmd:"set_fan", fan_enabled:t.value});
+  else if (t.id === "fanmode") doAction({cmd:"set_fan", fan_mode:t.value});
+  else if (t.classList.contains("nightf"))
+    doAction({cmd:"set_fan", fan_night_start:$("nightstart").value,
+              fan_night_end:$("nightend").value, fan_night_cap:$("nightcap").value});
+  else if (t.classList.contains("fanslot")) {
+    const i = t.dataset.i, f = t.dataset.f;
+    doAction(f === "connector" ? {cmd:"set_fan_slot", index:i, connector:t.value}
+                               : {cmd:"set_fan_slot", index:i, target:t.value});
+  } else if (t.classList.contains("engchk")) {
+    const es = [...document.querySelectorAll(".engchk:checked")].map(x => x.value);
+    doAction({cmd:"set_engines", engines:es.join(",")});
+  }
 });
 
 // Panel de backups: crear + restaurar/borrar por backup (con modal).
@@ -1985,6 +2124,13 @@ class Handler(BaseHTTPRequestHandler):
                 set_message(f"vista: {v}")
             else:
                 set_message("vista no válida")
+        elif cmd == "set_engines":
+            raw = (data.get("engines", [""])[0] or "").replace("\n", ",")
+            es = [e.strip() for e in raw.split(",") if e.strip()]
+            if write_ui_engines(es):
+                set_message(f"motores visibles: {', '.join(es) or 'todos'}")
+            else:
+                set_message("no se pudieron guardar los motores visibles")
         elif cmd == "set_fan":
             _ok, msg = fan_set_action(data)
             set_message(msg)

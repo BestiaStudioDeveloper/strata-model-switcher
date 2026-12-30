@@ -44,6 +44,10 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   escritura reescrita para la P100) y `qwen4-mag` (Magnitude 0.3.59, servicio
   persistente en `:10100` — su tarjeta usa `health_url` en `model.json` para
   consultar su propia API en vez del `/health` del strata server).
+- **Pestaña «Ajustes»**: todo lo seleccionable en un sitio — vista de modelos,
+  motores visibles (`ui_engines`, patrón de `ui_view`), modelo de arranque,
+  ventiladores BMC (maestro/modo/slots/ventana y tope nocturno) y backups.
+  La barra superior deja un resumen de ventiladores (modo + RPM) con click a Ajustes.
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
 - **Backups del stack desde la web**: crear y restaurar puntos de rollback
   (engine con compilaciones, strata, venvs, perfiles) con retención automática
