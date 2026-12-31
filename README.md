@@ -53,7 +53,7 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
   `m5n` (Mistral 5 Nano 95B), `mg` (Muse Glimmer 1.5 30B), `ds4` (DeepSeek V4 /
   V4.1 Flash), `hy41` (Hy4.1 flash 220B), `404 Engine` (Qwen4-35B-A3B) y
   `Magnitude` (Qwen4-35B-A3B). En Ajustes se ven como «etiqueta (modelos)».
-  `hy41` exige CPU con AVX-512 (el E5-2620 v2 no la tiene: el motor no arranca aquí).
+  (`hy41` exige CPU con AVX-512 — el E5-2620 v2 no la tiene — y quedó desinstalado.)
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
 - **Backups del stack desde la web**: crear y restaurar puntos de rollback
   (engine con compilaciones, strata, venvs, perfiles) con retención automática

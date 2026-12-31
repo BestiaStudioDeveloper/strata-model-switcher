@@ -101,13 +101,6 @@ start_cmd() {
         sleep 30
       done
       ;;
-    hy41)
-      # hy41: servidor propio (OpenAI-compatible), patrón m5n/mg. OJO: el motor
-      # exige CPU con AVX-512 (F/BW/DQ/VL) — el E5-2620 v2 no la tiene y el
-      # motor la rechaza al arrancar ("the processor has no AVX-512").
-      exec bash /home/david/ai/engine/Scream-P100/engine-hy41/serve/run_server.sh \
-        --model "$dir/models" --alias hy41-flash --host "$HOST" --port "$PORT" -c "${HY41_CTX:-64k}"
-      ;;
     *)
       exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
       ;;
@@ -158,7 +151,7 @@ case "${1:-status}" in
     echo "STOPPED"
     ;;
   start|switch)
-    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|qwen4-ablit|m5n|muse-glimmer|ds41-ablit|qwen4-404|qwen4-mag|hy41>}"
+    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|qwen4-ablit|m5n|muse-glimmer|ds41-ablit|qwen4-404|qwen4-mag>}"
     # El nombre va a rutas y a un subshell: rechazar slashes y comillas, y
     # exigir que exista el modelo ANTES de tocar el sistema de archivos.
     case "$name" in

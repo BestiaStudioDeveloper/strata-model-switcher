@@ -68,7 +68,6 @@ ENGINE_META = {
     "m5n":            ("m5n", "Mistral 5 Nano 95B"),
     "mg":             ("mg", "Muse Glimmer 1.5 30B"),
     "ds4":            ("ds4", "DeepSeek V4 / V4.1 Flash"),
-    "hy41":           ("hy41", "Hy4.1 flash 220B"),
     "e404":           ("404 Engine", "Qwen4-35B-A3B"),
     "mag":            ("Magnitude", "Qwen4-35B-A3B"),
 }
