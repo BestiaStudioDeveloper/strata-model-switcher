@@ -58,6 +58,21 @@ UI_VIEWS = ("cards", "grouped", "storage", "table", "mini")
 DEFAULT_VIEW = "cards"
 ENGINES_FILE = STATE_DIR / "ui_engines"
 
+# Motores canónicos (los del repo Scream-P100 + los nuestros): id -> (etiqueta,
+# modelo que ejecuta). Sale a la UI como engines_meta; la pestaña Ajustes pinta
+# «etiqueta (modelos)» y las vistas agrupadas usan solo la etiqueta.
+ENGINE_META = {
+    "q4e":            ("q4e", "Qwen4-35B-A3B"),
+    "strata-split-2": ("strata-split-2", "Qwen4-35B-A3B · Flash-Next · Edge0"),
+    "ink2":           ("ink2", "Inkling 2 Mini"),
+    "m5n":            ("m5n", "Mistral 5 Nano 95B"),
+    "mg":             ("mg", "Muse Glimmer 1.5 30B"),
+    "ds4":            ("ds4", "DeepSeek V4 / V4.1 Flash"),
+    "hy41":           ("hy41", "Hy4.1 flash 220B"),
+    "e404":           ("404 Engine", "Qwen4-35B-A3B"),
+    "mag":            ("Magnitude", "Qwen4-35B-A3B"),
+}
+
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json
 # (o profile.json) aparece en la UI sin tocar código. model.json es opcional
 # para strata (da nombre/chips/desc; si falta se deriva del directorio).
@@ -1213,6 +1228,7 @@ def build_state():
         "boot_model": boot,
         "view": read_ui_view(),
         "engines": read_ui_engines(),
+        "engines_meta": ENGINE_META,
         "status_line": run_ctl("status")[1],
         "engine": health,
         "mem": mem_info(),
@@ -1582,8 +1598,9 @@ const VIEWS = [
   {id:"table",   name:"Tabla compacta",     short:"Tabla",     desc:"Una fila por modelo: estado, cuantización, chips y acciones. Muchísimos modelos sin apenas scroll."},
   {id:"mini",    name:"Mini",               short:"Mini",      desc:"Nombre, estado y botón por línea. Lo mínimo para cambiar de modelo en segundos."},
 ];
-const ENGINE_LABELS = {strata:"Strata · llama.cpp", ink2:"Inkling 2", m5n:"Mistral 5 Nano", mg:"Muse Glimmer", ds41:"DeepSeek V4.1", e404:"404 Engine", mag:"Magnitude"};
-const ENGINE_ORDER = ["strata","ink2","m5n","mg","e404","mag"];
+const ENGINE_META = INITIAL.engines_meta || {};
+const ENGINE_LABELS = Object.fromEntries(Object.entries(ENGINE_META).map(([k, v]) => [k, v[0]]));
+const ENGINE_ORDER = Object.keys(ENGINE_META);
 const collapsedEngines = new Set();
 let curTab = "modelos";
 
@@ -1770,16 +1787,16 @@ function renderAjustes(){
   const v = S.view || "cards";
   $("viewsel2").innerHTML = VIEWS.map(x =>
     `<option value="${x.id}"${x.id === v ? " selected" : ""}>${esc(x.name)}</option>`).join("");
-  // Motores visibles (orden de ENGINE_ORDER; sin selección = todos)
-  const engs = [];
-  for (const m of S.models) { const e = m.engine || "?"; if (!engs.includes(e)) engs.push(e); }
-  engs.sort((a, b) => {
-    const ia = ENGINE_ORDER.indexOf(a), ib = ENGINE_ORDER.indexOf(b);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-  });
+  // Motores visibles: registro canónico (ENGINE_META, en su orden) + cualquier
+  // motor fuera de él; sin selección = todos. Etiqueta con el modelo entre paréntesis.
+  const engs = Object.keys(ENGINE_META);
+  for (const m of S.models) { const e = m.engine || "?"; if (e && !engs.includes(e)) engs.push(e); }
   const vis = new Set((S.engines && S.engines.length) ? S.engines : engs);
-  $("engchkbox").innerHTML = engs.map(e =>
-    `<label><input type="checkbox" class="engchk" value="${esc(e)}"${vis.has(e) ? " checked" : ""}> ${esc(ENGINE_LABELS[e] || e)}</label>`).join("");
+  $("engchkbox").innerHTML = engs.map(e => {
+    const meta = ENGINE_META[e];
+    const lab = meta ? `${meta[0]} (${meta[1]})` : (ENGINE_LABELS[e] || e);
+    return `<label title="id: ${esc(e)}"><input type="checkbox" class="engchk" value="${esc(e)}"${vis.has(e) ? " checked" : ""}> ${esc(lab)}</label>`;
+  }).join("");
   // Modelo de arranque
   const ready = S.models.filter(m => m.ready);
   $("bootsel").innerHTML = ready.map(m =>

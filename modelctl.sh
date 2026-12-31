@@ -59,8 +59,8 @@ start_cmd() {
         --model "$dir/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" \
         --alias muse-glimmer-1.5 --host "$HOST" --port "$PORT" -c "${MG_CTX:-262144}"
       ;;
-    ds41)
-      # ds41: DeepSeek V4.1 Flash 552B (AtomicChat, sin censura). ds4_server.py + motor ds41;
+    ds4)
+      # ds4: DeepSeek V4.1 Flash 552B (el motor sirve también V4 Flash 284B) (AtomicChat, sin censura). ds4_server.py + motor ds41;
       # la tabla Engram (103 GB) viene embebida en el shard 00003 (DS4_ENGRAM la señala) y el
       # drafter DSpark se convierte a dspark.gguf (DS4_MTP). Los expertos viven en RAM (~115 GB).
       exec env PY="$dir/venv/bin/python" \
@@ -70,7 +70,7 @@ start_cmd() {
         --model "$dir/models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00007.gguf" \
         --alias deepseek-v41 --host "$HOST" --port "$PORT" -c "${DS41_CTX:-64k}"
       ;;
-    qwen4-404)
+    e404)
       # 404 Engine: Q4E de Scream con la escritura reescrita para la P100. Mismo
       # fichero de modelo que qwen4-ablit; sirve con el strata server del checkout
       # del modelo y profile-404.json (exe/cwd/vocab apuntan al repo 404-engine).
@@ -78,7 +78,7 @@ start_cmd() {
         --config /home/david/ai/models/qwen4-ablit/profile-404.json \
         --host "$HOST" --port "$PORT"
       ;;
-    qwen4-mag)
+    mag)
       # Magnitude: servicio persistente en :10100 (Vulkan en las P100; su backend
       # CUDA exige sm_80+). Arranca el servicio si falta (setsid: sobrevive al stop
       # de esta tarjeta), carga el modelo y mantiene el subshell vivo mientras
@@ -100,6 +100,13 @@ start_cmd() {
       while "$MAG" status 2>/dev/null | awk '/Active model/{print}' | grep -q "abliterated UD"; do
         sleep 30
       done
+      ;;
+    hy41)
+      # hy41: servidor propio (OpenAI-compatible), patrón m5n/mg. OJO: el motor
+      # exige CPU con AVX-512 (F/BW/DQ/VL) — el E5-2620 v2 no la tiene y el
+      # motor la rechaza al arrancar ("the processor has no AVX-512").
+      exec bash /home/david/ai/engine/Scream-P100/engine-hy41/serve/run_server.sh \
+        --model "$dir/models" --alias hy41-flash --host "$HOST" --port "$PORT" -c "${HY41_CTX:-64k}"
       ;;
     *)
       exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
@@ -151,7 +158,7 @@ case "${1:-status}" in
     echo "STOPPED"
     ;;
   start|switch)
-    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|m5n|muse-glimmer|ds41-ablit>}"
+    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|qwen4-ablit|m5n|muse-glimmer|ds41-ablit|qwen4-404|qwen4-mag|hy41>}"
     # El nombre va a rutas y a un subshell: rechazar slashes y comillas, y
     # exigir que exista el modelo ANTES de tocar el sistema de archivos.
     case "$name" in
