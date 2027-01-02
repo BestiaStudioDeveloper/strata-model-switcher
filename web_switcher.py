@@ -70,6 +70,7 @@ ENGINE_META = {
     "ds4":            ("ds4", "DeepSeek V4 / V4.1 Flash"),
     "e404":           ("404 Engine", "Qwen4-35B-A3B"),
     "mag":            ("Magnitude", "Qwen4-35B-A3B"),
+    "fle":            ("FLE · Vulkan", "Llama 3.2 1B"),
 }
 
 # Descubrimiento de modelos: cualquier carpeta de ~/ai/models con model.json

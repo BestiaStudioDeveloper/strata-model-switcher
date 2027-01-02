@@ -51,8 +51,11 @@ tarjetas responsivas, botones *Activar* / *Detener* y selector de modelo para el
 - **Motores con nombre canónico** (registro `ENGINE_META`): `q4e` (Qwen4-35B-A3B),
   `strata-split-2` (Qwen4-35B-A3B · Flash-Next · Edge0), `ink2` (Inkling 2 Mini),
   `m5n` (Mistral 5 Nano 95B), `mg` (Muse Glimmer 1.5 30B), `ds4` (DeepSeek V4 /
-  V4.1 Flash), `hy41` (Hy4.1 flash 220B), `404 Engine` (Qwen4-35B-A3B) y
-  `Magnitude` (Qwen4-35B-A3B). En Ajustes se ven como «etiqueta (modelos)».
+  V4.1 Flash), `hy41` (Hy4.1 flash 220B), `404 Engine` (Qwen4-35B-A3B),
+  `Magnitude` (Qwen4-35B-A3B) y `fle` (FLE · Vulkan, Llama 3.2 1B — el modelo
+  de prueba de FLE Link; los motores CUDA de FLE piden sm_75+ y las P100 son
+  Pascal, así que el stack FLE arranca por Vulkan). En Ajustes se ven como
+  «etiqueta (modelos)».
   (`hy41` exige CPU con AVX-512 — el E5-2620 v2 no la tiene — y quedó desinstalado.)
 - Log del motor en vivo (auto-scroll) y actualización de estado cada 5 s.
 - **Backups del stack desde la web**: crear y restaurar puntos de rollback

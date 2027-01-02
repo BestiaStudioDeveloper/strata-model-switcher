@@ -101,6 +101,15 @@ start_cmd() {
         sleep 30
       done
       ;;
+    fle)
+      # FLE: llama.cpp de FLE Link (build Vulkan en engine-fle/). Los motores CUDA de FLE
+      # (2.x y 1.5.x) son CUDA 13.4 = sm_75+, y las P100 son Pascal (sm_60): aquí el
+      # stack FLE arranca por Vulkan. llama-server sirve el GGUF de la tarjeta;
+      # -ngl 99 lo deja entero en VRAM (el modelo de prueba de FLE Link: Llama 3.2 1B).
+      exec engine-fle/llama-server \
+        --model "$dir/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf" \
+        --host "$HOST" --port "$PORT" -c "${FLE32_CTX:-32768}" -ngl 99
+      ;;
     *)
       exec bash run.sh "$dir" --host "$HOST" --port "$PORT"
       ;;
@@ -151,7 +160,7 @@ case "${1:-status}" in
     echo "STOPPED"
     ;;
   start|switch)
-    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|qwen4-ablit|m5n|muse-glimmer|ds41-ablit|qwen4-404|qwen4-mag>}"
+    name="${2:?Uso: $0 start <flash-next|edge0|ink2|qwen4|qwen4-ablit|m5n|muse-glimmer|ds41-ablit|qwen4-404|qwen4-mag|fle-llama32>}"
     # El nombre va a rutas y a un subshell: rechazar slashes y comillas, y
     # exigir que exista el modelo ANTES de tocar el sistema de archivos.
     case "$name" in
