@@ -232,7 +232,8 @@ def active_id():
 def engine_health(health_url=""):
     """GET /health del API: {ok, loaded, model} con tolerancia a variantes.
     health_url: endpoint propio del modelo activo (p.ej. /inference/v1/models de
-    Magnitude, que devuelve {data:[{id}]} en vez de {loaded, model})."""
+    Magnitude, que devuelve {data:[{id}]} en vez de {loaded, model}; o el
+    /v1/models de llama-server, que devuelve {models:[{name}]})."""
     url = health_url or f"http://{ENGINE_HOST}:{ENGINE_PORT}/health"
     try:
         with urllib.request.urlopen(url, timeout=2.5) as r:
@@ -240,6 +241,10 @@ def engine_health(health_url=""):
         data = body.get("data")
         if isinstance(data, list) and data and isinstance(data[0], dict):
             return {"ok": True, "loaded": True, "model": data[0].get("id")}
+        models = body.get("models")
+        if isinstance(models, list) and models and isinstance(models[0], dict):
+            return {"ok": True, "loaded": True,
+                    "model": models[0].get("name") or models[0].get("model")}
         loaded = body.get("loaded", None)
         model = body.get("model") or body.get("model_name")
         return {"ok": True, "loaded": loaded, "model": model}
